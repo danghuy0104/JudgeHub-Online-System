@@ -9,6 +9,14 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { CreateClassDto } from './dto/create-class.dto';
 import { UpdateClassDto } from './dto/update-class.dto';
 import { AddStudentDto } from './dto/add-student.dto';
+import { UploadRosterDto } from './dto/upload-roster.dto';
+
+interface HomeworkTask {
+  id?: unknown;
+  problem_id?: unknown;
+  title?: unknown;
+  points?: unknown;
+}
 
 @Injectable()
 export class ClassesService {
@@ -19,6 +27,7 @@ export class ClassesService {
     return this.prisma.class.create({
       data: {
         name: createClassDto.name,
+        subject: createClassDto.subject?.trim(),
         description: createClassDto.description,
         semester: createClassDto.semester,
         invite_code: inviteCode,
@@ -31,7 +40,9 @@ export class ClassesService {
   async findAll() {
     return this.prisma.class.findMany({
       include: {
-        admin: { select: { id: true, email: true, username: true } },
+        admin: {
+          select: { id: true, email: true, username: true, full_name: true },
+        },
         students: {
           include: {
             student: {
@@ -64,7 +75,9 @@ export class ClassesService {
     const cls = await this.prisma.class.findUnique({
       where: { id },
       include: {
-        admin: { select: { id: true, email: true, username: true } },
+        admin: {
+          select: { id: true, email: true, username: true, full_name: true },
+        },
         students: {
           include: {
             student: {
@@ -72,6 +85,8 @@ export class ClassesService {
                 id: true,
                 email: true,
                 username: true,
+                full_name: true,
+                student_code: true,
                 elo_rating: true,
                 created_at: true,
                 _count: {
@@ -96,7 +111,11 @@ export class ClassesService {
     return cls;
   }
 
-  async update(id: string, updateClassDto: UpdateClassDto, instructorId: string) {
+  async update(
+    id: string,
+    updateClassDto: UpdateClassDto,
+    instructorId: string,
+  ) {
     const cls = await this.findOne(id);
     if (cls.admin_id !== instructorId) {
       throw new ForbiddenException('Bạn không có quyền chỉnh sửa lớp học này.');
@@ -117,23 +136,44 @@ export class ClassesService {
     });
   }
 
-  async addStudent(classId: string, addStudentDto: AddStudentDto, instructorId: string) {
+  async addStudent(
+    classId: string,
+    addStudentDto: AddStudentDto,
+    instructorId: string,
+  ) {
     const cls = await this.findOne(classId);
     if (cls.admin_id !== instructorId) {
-      throw new ForbiddenException('Bạn không có quyền thêm sinh viên vào lớp học này.');
+      throw new ForbiddenException(
+        'Bạn không có quyền thêm sinh viên vào lớp học này.',
+      );
     }
 
-    if (!addStudentDto.email && !addStudentDto.student_id) {
-      throw new BadRequestException('Vui lòng cung cấp email hoặc ID của sinh viên');
+    if (
+      !addStudentDto.email &&
+      !addStudentDto.student_id &&
+      !addStudentDto.student_code
+    ) {
+      throw new BadRequestException(
+        'Vui lòng cung cấp email hoặc MSSV của sinh viên',
+      );
     }
 
     const user = await this.prisma.user.findFirst({
       where: addStudentDto.email
-        ? { email: { equals: addStudentDto.email.trim().toLowerCase(), mode: 'insensitive' } }
-        : { id: addStudentDto.student_id },
+        ? {
+            email: {
+              equals: addStudentDto.email.trim().toLowerCase(),
+              mode: 'insensitive',
+            },
+          }
+        : addStudentDto.student_code
+          ? { student_code: addStudentDto.student_code.trim() }
+          : { id: addStudentDto.student_id },
     });
     if (!user) {
-      throw new NotFoundException('Không tìm thấy tài khoản sinh viên với thông tin đã cung cấp');
+      throw new NotFoundException(
+        'Không tìm thấy tài khoản sinh viên với thông tin đã cung cấp',
+      );
     }
 
     const existing = await this.prisma.classStudent.findUnique({
@@ -155,12 +195,18 @@ export class ClassesService {
     });
   }
 
-  async removeStudent(classId: string, studentId: string, instructorId?: string) {
+  async removeStudent(
+    classId: string,
+    studentId: string,
+    instructorId?: string,
+  ) {
     const cls = await this.findOne(classId);
     // Chỉ kiểm tra quyền sở hữu khi kick sinh viên (instructorId được truyền).
     // Sinh viên tự rời lớp (từ endpoint /leave) không truyền instructorId.
     if (instructorId && cls.admin_id !== instructorId) {
-      throw new ForbiddenException('Bạn không có quyền xóa sinh viên khỏi lớp học này.');
+      throw new ForbiddenException(
+        'Bạn không có quyền xóa sinh viên khỏi lớp học này.',
+      );
     }
     return this.prisma.classStudent.delete({
       where: {
@@ -175,27 +221,132 @@ export class ClassesService {
   async joinStudent(classId: string, studentId: string, code?: string) {
     const cls = await this.findOne(classId);
     if (!cls.is_public) {
-      if (!code || code.trim().toUpperCase() !== cls.invite_code.toUpperCase()) {
+      if (
+        !code ||
+        code.trim().toUpperCase() !== cls.invite_code.toUpperCase()
+      ) {
         throw new ForbiddenException(
           'Lớp học này ở chế độ Riêng tư (Private). Bạn cần nhập đúng Mã tham gia (Enrollment Code) để vào lớp hoặc được Giảng viên mời vào danh sách.',
         );
       }
     }
     const existing = await this.prisma.classStudent.findUnique({
-      where: { class_id_student_id: { class_id: classId, student_id: studentId } },
+      where: {
+        class_id_student_id: { class_id: classId, student_id: studentId },
+      },
     });
     if (existing) throw new ConflictException('Sinh viên đã nằm trong lớp này');
+
+    await this.assertInRoster(classId, studentId);
 
     return this.prisma.classStudent.create({
       data: { class_id: classId, student_id: studentId },
     });
   }
 
+  /**
+   * Nếu lớp đã có danh sách MSSV (giảng viên tải lên), chỉ sinh viên có MSSV nằm trong
+   * danh sách mới được tham gia; ngược lại không duyệt.
+   */
+  private async assertInRoster(classId: string, studentId: string) {
+    const rosterCount = await this.prisma.classRosterEntry.count({
+      where: { class_id: classId },
+    });
+    if (!rosterCount) return;
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: studentId },
+      select: { student_code: true },
+    });
+    if (!user?.student_code) {
+      throw new ForbiddenException(
+        'Bạn không có trong danh sách lớp nên chưa được tham gia. Vui lòng liên hệ giảng viên.',
+      );
+    }
+    const entry = await this.prisma.classRosterEntry.findUnique({
+      where: {
+        class_id_student_code: {
+          class_id: classId,
+          student_code: user.student_code,
+        },
+      },
+    });
+    if (!entry) {
+      throw new ForbiddenException(
+        'Bạn không có trong danh sách lớp nên chưa được tham gia. Vui lòng liên hệ giảng viên.',
+      );
+    }
+  }
+
+  private async assertOwner(classId: string, instructorId: string) {
+    const cls = await this.findOne(classId);
+    if (cls.admin_id !== instructorId) {
+      throw new ForbiddenException('Bạn không có quyền quản lý danh sách của lớp học này.');
+    }
+  }
+
+  /** Tải lên (thay thế toàn bộ) danh sách MSSV của lớp */
+  async uploadRoster(classId: string, dto: UploadRosterDto, instructorId: string) {
+    await this.assertOwner(classId, instructorId);
+
+    const codes = [
+      ...new Set(dto.codes.map((c) => String(c).trim()).filter((c) => /^\d{8}$/.test(c))),
+    ];
+    if (codes.length === 0) {
+      throw new BadRequestException('Không có MSSV hợp lệ (8 chữ số) trong danh sách.');
+    }
+
+    await this.prisma.$transaction([
+      this.prisma.classRosterEntry.deleteMany({ where: { class_id: classId } }),
+      this.prisma.classRosterEntry.createMany({
+        data: codes.map((student_code) => ({ class_id: classId, student_code })),
+        skipDuplicates: true,
+      }),
+    ]);
+    return this.getRoster(classId, instructorId);
+  }
+
+  async getRoster(classId: string, instructorId: string) {
+    await this.assertOwner(classId, instructorId);
+    const entries = await this.prisma.classRosterEntry.findMany({
+      where: { class_id: classId },
+      select: { student_code: true, created_at: true },
+    });
+    if (entries.length === 0) {
+      return { count: 0, joined_count: 0, uploaded_at: null as Date | null, students: [] };
+    }
+    const joinedStudents = await this.prisma.classStudent.findMany({
+      where: {
+        class_id: classId,
+        student: { student_code: { in: entries.map((e) => e.student_code) } },
+      },
+      select: { student: { select: { student_code: true } } },
+    });
+    const joinedCodes = new Set(joinedStudents.map((student) => student.student.student_code));
+    return {
+      count: entries.length,
+      joined_count: joinedCodes.size,
+      uploaded_at: entries[0].created_at,
+      students: entries.map(({ student_code }) => ({
+        student_code,
+        joined: joinedCodes.has(student_code),
+      })),
+    };
+  }
+
+  /** Xóa danh sách → lớp quay về chế độ nhận sinh viên bình thường */
+  async clearRoster(classId: string, instructorId: string) {
+    await this.assertOwner(classId, instructorId);
+    await this.prisma.classRosterEntry.deleteMany({ where: { class_id: classId } });
+    return { count: 0, joined_count: 0, uploaded_at: null, students: [] };
+  }
+
   async joinByCode(inviteCode: string, studentId: string) {
     const cls = await this.prisma.class.findUnique({
       where: { invite_code: inviteCode.trim().toUpperCase() },
     });
-    if (!cls) throw new NotFoundException(`Không tìm thấy lớp với mã "${inviteCode}".`);
+    if (!cls)
+      throw new NotFoundException(`Không tìm thấy lớp với mã "${inviteCode}".`);
     return this.joinStudent(cls.id, studentId, inviteCode);
   }
 
@@ -211,6 +362,7 @@ export class ClassesService {
                 email: true,
                 username: true,
                 full_name: true,
+                student_code: true,
               },
             },
           },
@@ -227,7 +379,9 @@ export class ClassesService {
     }
 
     if (instructorId && cls.admin_id !== instructorId) {
-      throw new ForbiddenException('Bạn không có quyền xem sổ điểm của lớp này.');
+      throw new ForbiddenException(
+        'Bạn không có quyền xem sổ điểm của lớp này.',
+      );
     }
 
     // Lấy tất cả problem_ids từ các bài tập về nhà của lớp
@@ -241,15 +395,33 @@ export class ClassesService {
     }> = [];
 
     const homeworkColumns = cls.homeworks.map((hw) => {
-      const tasks = Array.isArray(hw.tasks) ? (hw.tasks as any[]) : [];
+      const tasks: unknown[] = Array.isArray(hw.tasks) ? hw.tasks : [];
       const parsedTasks = tasks.map((t, idx) => {
-        const taskId = t.id || `task_${idx}`;
-        const problemId = t.problem_id || (t.id && String(t.id).includes('-') ? t.id : undefined);
+        const task =
+          typeof t === 'object' && t !== null
+            ? (t as unknown as HomeworkTask)
+            : {};
+        const rawTaskId =
+          typeof task.id === 'string' && task.id ? task.id : undefined;
+        const rawProblemId =
+          typeof task.problem_id === 'string' && task.problem_id
+            ? task.problem_id
+            : undefined;
+        const taskId = rawTaskId || `task_${idx}`;
+        const problemId =
+          rawProblemId ||
+          (rawTaskId && rawTaskId.includes('-') ? rawTaskId : undefined);
         const taskInfo = {
           task_id: taskId,
           problem_id: problemId,
-          title: t.title || `Bài ${idx + 1}`,
-          points: Number(t.points) || 10,
+          title:
+            typeof task.title === 'string' && task.title
+              ? task.title
+              : `Bài ${idx + 1}`,
+          points:
+            typeof task.points === 'number' && Number.isFinite(task.points)
+              ? task.points
+              : 10,
         };
         allTaskProblems.push({
           homework_id: hw.id,
@@ -273,25 +445,26 @@ export class ClassesService {
       .map((t) => t.problem_id)
       .filter((pid): pid is string => Boolean(pid));
 
-    const submissions = problemIds.length > 0 && studentIds.length > 0
-      ? await this.prisma.submission.findMany({
-          where: {
-            user_id: { in: studentIds },
-            problem_id: { in: problemIds },
-          },
-          orderBy: { created_at: 'desc' },
-          select: {
-            id: true,
-            user_id: true,
-            problem_id: true,
-            status: true,
-            score: true,
-            instructor_score: true,
-            instructor_feedback: true,
-            created_at: true,
-          },
-        })
-      : [];
+    const submissions =
+      problemIds.length > 0 && studentIds.length > 0
+        ? await this.prisma.submission.findMany({
+            where: {
+              user_id: { in: studentIds },
+              problem_id: { in: problemIds },
+            },
+            orderBy: { created_at: 'desc' },
+            select: {
+              id: true,
+              user_id: true,
+              problem_id: true,
+              status: true,
+              score: true,
+              instructor_score: true,
+              instructor_feedback: true,
+              created_at: true,
+            },
+          })
+        : [];
 
     // Map sinh viên với kết quả từng bài tập
     const studentGrades = cls.students.map((entry) => {
@@ -303,7 +476,9 @@ export class ClassesService {
       const grades = allTaskProblems.map((task) => {
         totalAssignedScore += task.points;
         const studentSubs = task.problem_id
-          ? submissions.filter((s) => s.user_id === st.id && s.problem_id === task.problem_id)
+          ? submissions.filter(
+              (s) => s.user_id === st.id && s.problem_id === task.problem_id,
+            )
           : [];
 
         // Tìm bài nộp tốt nhất (ACCEPTED ưu tiên hàng đầu, hoặc điểm cao nhất)
@@ -313,9 +488,22 @@ export class ClassesService {
         const isAccepted = bestSub?.status === 'ACCEPTED';
         if (isAccepted) completedTasks++;
 
+        // Lần nộp gần nhất (submissions đã sắp xếp mới → cũ)
+        const latestSub = studentSubs[0] || null;
+
         let effectiveScore = 0;
-        if (bestSub) {
-          if (bestSub.instructor_score !== null && bestSub.instructor_score !== undefined) {
+        if (
+          latestSub &&
+          latestSub.instructor_score !== null &&
+          latestSub.instructor_score !== undefined
+        ) {
+          // Giảng viên đã chấm lần nộp gần nhất → ưu tiên điểm này
+          effectiveScore = (latestSub.instructor_score / 10) * task.points;
+        } else if (bestSub) {
+          if (
+            bestSub.instructor_score !== null &&
+            bestSub.instructor_score !== undefined
+          ) {
             effectiveScore = (bestSub.instructor_score / 10) * task.points;
           } else if (isAccepted) {
             effectiveScore = task.points;
@@ -338,18 +526,33 @@ export class ClassesService {
           instructor_feedback: bestSub ? bestSub.instructor_feedback : null,
           submission_id: bestSub ? bestSub.id : null,
           submitted_at: bestSub ? bestSub.created_at : null,
+          earned_score: Math.round(effectiveScore * 100) / 100,
+          latest_submission_id: latestSub ? latestSub.id : null,
+          latest_status: latestSub ? latestSub.status : null,
+          latest_instructor_score: latestSub
+            ? latestSub.instructor_score
+            : null,
+          latest_instructor_feedback: latestSub
+            ? latestSub.instructor_feedback
+            : null,
+          latest_submitted_at: latestSub ? latestSub.created_at : null,
         };
       });
 
       const totalTasks = allTaskProblems.length;
-      const completionRate = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
-      const finalScore = totalAssignedScore > 0 ? Math.round((totalEarnedScore / totalAssignedScore) * 100) / 10 : 0;
+      const completionRate =
+        totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
+      const finalScore =
+        totalAssignedScore > 0
+          ? Math.round((totalEarnedScore / totalAssignedScore) * 100) / 10
+          : 0;
 
       return {
         id: st.id,
         email: st.email,
         username: st.username,
         full_name: st.full_name,
+        student_code: st.student_code,
         summary: {
           total_tasks: totalTasks,
           completed_tasks: completedTasks,

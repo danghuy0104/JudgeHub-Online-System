@@ -24,8 +24,6 @@ export const SUPPORTED_LANGUAGES: LanguageVersionConfig[] = [
     monacoLang: 'cpp',
     badgeColor: 'bg-blue-500/10 text-blue-600 border-blue-500/20',
     template: `#include <iostream>
-#include <vector>
-#include <algorithm>
 
 using namespace std;
 
@@ -50,8 +48,6 @@ int main() {
     monacoLang: 'cpp',
     badgeColor: 'bg-blue-500/10 text-blue-600 border-blue-500/20',
     template: `#include <iostream>
-#include <vector>
-#include <algorithm>
 
 using namespace std;
 
@@ -235,26 +231,6 @@ if __name__ == '__main__':
     main()
 `,
   },
-  {
-    id: 'PYPY3',
-    name: 'PyPy 3.10',
-    category: 'PYTHON',
-    categoryLabel: 'Python',
-    compiler: 'PyPy 7.3 JIT',
-    description: 'JIT Compiler tối ưu siêu tốc cho bài giải thuật Python (3-10x tốc độ)',
-    extension: '.py',
-    monacoLang: 'python',
-    badgeColor: 'bg-green-500/10 text-green-600 border-green-500/20',
-    template: `import sys
-
-def main():
-    input = sys.stdin.readline
-    # TODO: Đọc dữ liệu và giải thuật toán tại đây
-
-if __name__ == '__main__':
-    main()
-`,
-  },
 
   // Java
   {
@@ -396,58 +372,14 @@ func main() {
 `,
   },
 
-  // JavaScript / Node.js
-  {
-    id: 'NODE18',
-    name: 'Node.js 18 LTS',
-    category: 'NODE',
-    categoryLabel: 'JavaScript / Node.js',
-    compiler: 'Node.js v18.x LTS (V8 Engine)',
-    description: 'JavaScript ES2022 trên nền Node 18',
-    extension: '.js',
-    monacoLang: 'javascript',
-    badgeColor: 'bg-yellow-500/10 text-yellow-600 border-yellow-500/20',
-    template: `const fs = require('fs');
-
-function main() {
-    const input = fs.readFileSync(0, 'utf-8').trim();
-    if (!input) return;
-    // TODO: Đọc dữ liệu và giải thuật toán tại đây
-}
-
-main();
-`,
-  },
-  {
-    id: 'NODE20',
-    name: 'Node.js 20 LTS',
-    category: 'NODE',
-    categoryLabel: 'JavaScript / Node.js',
-    compiler: 'Node.js v20.x LTS',
-    description: 'JavaScript ES2023 hiện đại, tối ưu tốc độ V8',
-    extension: '.js',
-    monacoLang: 'javascript',
-    badgeColor: 'bg-yellow-500/10 text-yellow-600 border-yellow-500/20',
-    template: `const fs = require('fs');
-
-function main() {
-    const input = fs.readFileSync(0, 'utf-8').trim();
-    if (!input) return;
-    // TODO: Đọc dữ liệu và giải thuật toán tại đây
-}
-
-main();
-`,
-  },
 ];
 
 export const LANGUAGE_CATEGORIES = [
-  { key: 'CPP', label: 'C++', icon: '🔵', desc: 'C++11, C++14, C++17, C++20' },
-  { key: 'PYTHON', label: 'Python', icon: '🐍', desc: 'Python 3.8, 3.10, 3.11, 3.12, PyPy 3.10' },
-  { key: 'JAVA', label: 'Java', icon: '☕', desc: 'Java 8, 11, 17, 21 LTS' },
-  { key: 'C', label: 'C', icon: '⚙️', desc: 'C99, C11' },
-  { key: 'GO', label: 'Go', icon: '🦫', desc: 'Go 1.20, Go 1.22' },
-  { key: 'NODE', label: 'Node.js', icon: '🌐', desc: 'Node.js 18, 20 LTS' },
+  { key: 'CPP', label: 'C++', icon: 'C++', desc: 'C++11, C++14, C++17, C++20' },
+  { key: 'PYTHON', label: 'Python', icon: 'Py', desc: 'Python 3.8, 3.10, 3.11, 3.12' },
+  { key: 'JAVA', label: 'Java', icon: 'Java', desc: 'Java 8, 11, 17, 21 LTS' },
+  { key: 'C', label: 'C', icon: 'C', desc: 'C99, C11' },
+  { key: 'GO', label: 'Go', icon: 'Go', desc: 'Go 1.20, Go 1.22' },
 ] as const;
 
 export function getLanguageConfig(idOrCategory: string): LanguageVersionConfig {
@@ -461,9 +393,8 @@ export function getLanguageConfig(idOrCategory: string): LanguageVersionConfig {
   if (upper === 'JAVA') return SUPPORTED_LANGUAGES.find((l) => l.id === 'JAVA21')!;
   if (upper === 'C') return SUPPORTED_LANGUAGES.find((l) => l.id === 'C11')!;
   if (upper === 'GO') return SUPPORTED_LANGUAGES.find((l) => l.id === 'GO1_22')!;
-  if (upper === 'NODE' || upper === 'JS' || upper === 'JAVASCRIPT') return SUPPORTED_LANGUAGES.find((l) => l.id === 'NODE20')!;
 
-  return SUPPORTED_LANGUAGES[2]; // Default C++17
+  return SUPPORTED_LANGUAGES.find((l) => l.id === 'CPP17') ?? SUPPORTED_LANGUAGES[0]; // Default C++17
 }
 
 export function getAllowedLanguagesList(allowed?: string[]): LanguageVersionConfig[] {
@@ -471,9 +402,16 @@ export function getAllowedLanguagesList(allowed?: string[]): LanguageVersionConf
     return SUPPORTED_LANGUAGES;
   }
   const set = new Set(allowed.map((s) => s.toUpperCase()));
-  return SUPPORTED_LANGUAGES.filter(
+  const filtered = SUPPORTED_LANGUAGES.filter(
     (l) => set.has(l.id.toUpperCase()) || set.has(l.category.toUpperCase()),
   );
+  // Nếu đề chỉ cho phép các ngôn ngữ đã bị gỡ (PyPy, Node.js...) thì dùng toàn bộ danh sách
+  return filtered.length > 0 ? filtered : SUPPORTED_LANGUAGES;
+}
+
+/** Nhãn gọn cho ô chọn ngôn ngữ: chỉ tên + phiên bản (vd "C++ 17", "Python 3.10", "Java 8", "C99"). */
+export function getLanguageLabel(cfg: LanguageVersionConfig): string {
+  return cfg.name.replace(/\s+LTS$/i, '').replace(/^C\+\+(\d+)$/, 'C++ $1');
 }
 
 export function mapVersionToApi(id: string): {
@@ -485,4 +423,27 @@ export function mapVersionToApi(id: string): {
     language: cfg.category,
     language_version: cfg.id,
   };
+}
+const LANGUAGE_DISPLAY: Record<string, string> = {
+  CPP: 'C++',
+  'C++': 'C++',
+  C: 'C',
+  PYTHON: 'Python',
+  JAVA: 'Java',
+  GO: 'Go',
+  NODE: 'JavaScript',
+  JAVASCRIPT: 'JavaScript',
+};
+
+/**
+ * Tên ngôn ngữ dễ đọc cho bảng bài nộp: "CPP" → "C++", "PYTHON" → "Python".
+ * Có language_version (vd "CPP17") thì hiện kèm phiên bản: "C++ 17".
+ */
+export function formatLanguageName(language?: string | null, version?: string | null): string {
+  if (version) {
+    const cfg = SUPPORTED_LANGUAGES.find((l) => l.id.toUpperCase() === version.toUpperCase());
+    if (cfg) return getLanguageLabel(cfg);
+  }
+  if (!language) return '—';
+  return LANGUAGE_DISPLAY[language.toUpperCase()] ?? language;
 }

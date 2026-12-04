@@ -15,6 +15,16 @@ export interface ContestDto {
   accessCode?: string;
   classId?: string;
   className?: string;
+  /** "Môn học - Tên lớp" của lớp mà kỳ thi riêng tư thuộc về */
+  classLabel?: string;
+  /** Sinh viên hiện tại đã đăng ký kỳ thi này (từ server) */
+  isRegistered?: boolean;
+  /** Số lần được phép rời màn hình trước khi bị loại */
+  maxCheatWarnings: number;
+  /** Bật chế độ lockdown (toàn màn hình) khi thi */
+  lockdownEnabled: boolean;
+  /** Mã giám thị thoát lockdown sớm (chỉ instructor nhận được) */
+  lockdownCode?: string;
 }
 
 interface ContestApiResponse {
@@ -25,6 +35,11 @@ interface ContestApiResponse {
   end_time: string;
   is_private: boolean;
   class_id?: string | null;
+  class?: { name: string; subject?: string | null } | null;
+  is_registered?: boolean;
+  max_cheat_warnings?: number;
+  lockdown_enabled?: boolean;
+  lockdown_code?: string | null;
   _count?: {
     problems?: number;
     contest_sessions?: number;
@@ -39,6 +54,10 @@ export interface LeaderboardEntryDto {
   solved: number;
   solvedCount: number;
   penalty: number;
+  /** Tổng điểm (điểm cao nhất mỗi bài) */
+  score?: number;
+  /** Tổng runtime (ms) của các bài nộp tốt nhất — dùng phá hòa khi bằng điểm */
+  runtime?: number;
   rating: number;
   user_id: string;
 }
@@ -65,11 +84,20 @@ export function fetchContests() {
         startTime: contest.start_time,
         endTime: contest.end_time,
         status,
+        isRegistered: contest.is_registered ?? false,
+        maxCheatWarnings: contest.max_cheat_warnings ?? 3,
+        lockdownEnabled: contest.lockdown_enabled ?? false,
+        lockdownCode: contest.lockdown_code ?? undefined,
         participantCount: contest._count?.contest_sessions ?? 0,
         problemCount: contest._count?.problems ?? 0,
         type: 'ICPC',
         visibility: contest.is_private ? 'private' : 'public',
         classId: contest.class_id ?? undefined,
+        classLabel: contest.class
+          ? contest.class.subject
+            ? `${contest.class.subject} - ${contest.class.name}`
+            : contest.class.name
+          : undefined,
       };
     })
   );
@@ -82,6 +110,9 @@ export function createContest(data: {
   end_time: string;
   is_private: boolean;
   class_id?: string;
+  max_cheat_warnings?: number;
+  lockdown_enabled?: boolean;
+  lockdown_code?: string;
 }) {
   return apiFetch<ContestApiResponse>('/api/v1/contests', {
     method: 'POST',
@@ -130,7 +161,18 @@ export function joinContest(contestId: string) {
     session_id: string;
     cheat_warnings?: number;
     is_disqualified?: boolean;
+    max_warnings?: number;
+    lockdown_enabled?: boolean;
+    end_time?: string;
   }>(`/api/v1/contests/${contestId}/join`, { method: 'POST' });
+}
+
+/** Sinh viên nhập mã giám thị để thoát lockdown sớm */
+export function verifyLockdownCode(contestId: string, code: string) {
+  return apiFetch<{ valid: boolean }>(`/api/v1/contests/${contestId}/lockdown/verify`, {
+    method: 'POST',
+    body: JSON.stringify({ code }),
+  });
 }
 
 export interface PlagiarismReportDto {
@@ -154,6 +196,92 @@ export function calculateContestElo(contestId: string) {
   return apiFetch<any>(`/api/v1/contests/${contestId}/calculate-elo`, {
     method: 'POST',
   });
+}
+
+export interface ContestProblemResultDto {
+  attempts: number;
+  score: number;
+  solved: boolean;
+  solved_at_minutes: number | null;
+  runtime: number | null;
+  latest_submission_id?: string | null;
+}
+
+export interface ContestResultRowDto {
+  rank: number;
+  user_id: string;
+  username: string;
+  email: string;
+  solved: number;
+  penalty: number;
+  score: number;
+  runtime: number;
+  cheat_warnings: number;
+  is_disqualified: boolean;
+  problems: Record<string, ContestProblemResultDto>;
+}
+
+export interface ContestResultsDto {
+  contest: {
+    id: string;
+    title: string;
+    start_time: string;
+    end_time: string;
+    lockdown_enabled: boolean;
+    max_cheat_warnings: number;
+  };
+  problems: Array<{ id: string; title: string }>;
+  results: ContestResultRowDto[];
+}
+
+export function fetchContestResults(contestId: string) {
+  return apiFetch<ContestResultsDto>(`/api/v1/contests/${contestId}/results`);
+}
+
+export type ViolationReason = 'TAB_HIDDEN' | 'WINDOW_BLUR' | 'FULLSCREEN_EXIT' | 'OTHER';
+
+export interface ContestSessionDto {
+  student_id: string;
+  username: string;
+  full_name?: string | null;
+  email: string;
+  cheat_warnings: number;
+  is_disqualified: boolean;
+  updated_at: string;
+  last_violation?: { reason: ViolationReason | string; at: string } | null;
+}
+
+export interface ContestViolationDto {
+  id: string;
+  student_id: string;
+  username: string;
+  reason: ViolationReason | string;
+  problem_id: string | null;
+  warnings_after: number;
+  at: string;
+}
+
+/** Trạng thái trực tiếp của một sinh viên do backend gửi qua socket (contest_presence_*). */
+export interface ContestPresenceDto {
+  student_id: string;
+  username: string;
+  full_name: string | null;
+  state: 'active' | 'away' | 'offline';
+  problem_id: string | null;
+  since: number;
+  last_seen: number;
+}
+
+export function fetchContestViolations(contestId: string, limit = 150) {
+  return apiFetch<ContestViolationDto[]>(`/api/v1/contests/${contestId}/violations?limit=${limit}`);
+}
+
+export function resetContestSession(contestId: string, studentId: string) {
+  return apiFetch<{ success: boolean }>(`/api/v1/contests/${contestId}/sessions/${studentId}/reset`, { method: 'POST' });
+}
+
+export function fetchContestSessions(contestId: string) {
+  return apiFetch<{ max_warnings: number; sessions: ContestSessionDto[] }>(`/api/v1/contests/${contestId}/sessions`);
 }
 
 export function fetchPlagiarismReports(contestId: string) {

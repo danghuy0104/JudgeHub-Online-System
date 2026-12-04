@@ -2,32 +2,23 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import ReactMarkdown from 'react-markdown';
-import { useQueryClient } from '@tanstack/react-query';
-import { getDetail, LANG_LABELS, Lang, ProblemDetail } from '../../data/problemDetails';
+import ReactMarkdown, { type Components } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { getDetail, Lang, ProblemDetail } from '../../data/problemDetails';
 import { ApiError, apiFetch } from '../../api/http';
 import { useProblemQuery } from '../../api/problems';
-import { useProblemSubmissionsQuery, type SubmissionDto } from '../../api/submissions';
-import {
-  SUPPORTED_LANGUAGES,
-  getAllowedLanguagesList,
-  getLanguageConfig,
-  mapVersionToApi,
-  LanguageVersionConfig,
-} from '../../config/languages';
-
-function highlightCode(raw: string): string {
-  const esc = (s: string) =>
-    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  let out = esc(raw || '');
-  out = out.replace(/(\/\/[^\n]*|#[^\n]*)/g, '<span class="text-[#6a9955]">$1</span>');
-  out = out.replace(/("[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*')/g, '<span class="text-[#ce9178]">$1</span>');
-  const kw = /\b(def|class|return|if|else|elif|for|while|import|from|in|include|int|float|double|char|void|bool|auto|vector|string|public|private|static|const|namespace|using|try|catch|new|throw|package|func|var|let)\b/g;
-  out = out.replace(kw, '<span class="text-[#569cd6] font-semibold">$1</span>');
-  return out;
-}
+import { useClassHomeworkQuery } from '../../api/homeworks';
+import { useProblemSubmissionsQuery, fetchSubmissionDetail, type SubmissionDto } from '../../api/submissions';
+import CodeEditor, { type CodeEditorHandle } from '../../components/CodeEditor';
+import { parseCompilerOutput, type Diagnostic } from '../../utils/compilerDiagnostics';
+import { readStoredEditorPreferences, subscribeEditorPreferences, type EditorPreferences } from '../../utils/editorPreferences';
+import SkillChips from '../../components/skills/SkillChips';
+import { useProblemSkillsQuery } from '../../api/skills';
 import { formatVNFull } from '../../utils/dateTime';
-import { joinContest } from '../../api/contests';
+import { attemptNumbers } from '../../utils/attempts';
+import { joinContest, fetchContestDetail, verifyLockdownCode } from '../../api/contests';
+import { setLockdownActive } from '../../context/lockdownStore';
 import { useToast } from '../../context/ToastContext';
 import { useAuth } from '../../context/AuthContext';
 import { type Socket } from 'socket.io-client';
@@ -35,7 +26,6 @@ import { createSocket } from '../../api/socket';
 import {
   HelpCircle,
   Send,
-  Eye,
   Columns,
   FileText,
   Code,
@@ -43,14 +33,12 @@ import {
   Play,
   Copy,
   RotateCcw,
-  Upload,
   ClipboardPaste,
   RefreshCw,
   X,
   CheckCircle2,
   XCircle,
   Clock,
-  Zap,
   Terminal,
   Bug,
   FlaskConical,
@@ -59,13 +47,68 @@ import {
   ChevronDown,
   ChevronUp,
   Sparkles,
+  ThumbsUp,
+  ThumbsDown,
   BookOpen,
-  ShieldAlert,
-  Monitor,
   Lock,
+  ChevronLeft,
+  ChevronRight,
+  AlertTriangle,
+  Info,
+  Ban, ShieldAlert, ShieldCheck, Unlock,
+  WrapText,
 } from 'lucide-react';
+import {
+  getAllowedLanguagesList,
+  getLanguageConfig,
+  getLanguageLabel,
+  mapVersionToApi,
+  formatLanguageName,
+} from '../../config/languages';
 import { getLocalizedProblemTitle, getLocalizedProblemDescription } from '../../utils/problemTranslation';
-import { getAiTutorHint, explainSubmissionError } from '../../api/ai';
+import { getAiTutorHint, explainSubmissionError, sendAiFeedback, type AiMeta } from '../../api/ai';
+
+function escapeHtml(s: string) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function highlight(code: string, lang: Lang): string {
+  const esc = escapeHtml(code);
+  let regex: RegExp;
+  if (lang === 'python') {
+    regex =
+      /(#[^\n]*)|("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|\b(\d+(?:\.\d+)?)\b|\b(def|return|if|elif|else|for|while|in|not|and|or|break|continue|import|from|as|class|lambda|pass|with|try|except|finally|True|False|None|print|range|len|input|map|int|str|list|sorted|sum|abs)\b/g;
+  } else if (lang === 'java') {
+    regex =
+      /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|\b(\d+(?:\.\d+)?[Ll]?)\b|\b(public|private|protected|static|final|class|interface|void|int|long|double|float|char|boolean|byte|short|return|if|else|for|while|do|break|continue|new|import|package|try|catch|finally|throw|throws|this|null|true|false)\b|\b([A-Z][A-Za-z0-9_]*)\b|(\w+)(?=\s*\()/g;
+  } else {
+    regex =
+      /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')|(^[ \t]*#[^\n]*)|\b(\d+(?:\.\d+)?[Ll]?)\b|\b(using|namespace|int|long|long long|double|float|char|void|bool|return|if|else|for|while|do|break|continue|struct|class|const|auto|true|false|nullptr|new|delete|public|private|static|sizeof|typedef)\b|\b(vector|string|cin|cout|endl|cerr|map|set|pair|queue|stack|priority_queue|array)\b|(\w+)(?=\s*\()/gm;
+  }
+
+  return esc.replace(regex, (match, comment, string, group3, group4, group5, group6, group7) => {
+    if (comment) return `<span class="tok-com">${comment}</span>`;
+    if (string) return `<span class="tok-str">${string}</span>`;
+    if (lang === 'python') {
+      if (group3) return `<span class="tok-num">${group3}</span>`;
+      if (group4) return `<span class="tok-kw">${group4}</span>`;
+      return match;
+    }
+    if (lang === 'java') {
+      if (group3) return `<span class="tok-num">${group3}</span>`;
+      if (group4) return `<span class="tok-kw">${group4}</span>`;
+      if (group5) return `<span class="tok-ty">${group5}</span>`;
+      if (group6) return `<span class="tok-fn">${group6}</span>`;
+      return match;
+    }
+    if (group3) return `<span class="tok-pp">${group3}</span>`;
+    if (group4) return `<span class="tok-num">${group4}</span>`;
+    if (group5) return `<span class="tok-kw">${group5}</span>`;
+    if (group6) return `<span class="tok-ty">${group6}</span>`;
+    if (group7) return `<span class="tok-fn">${group7}</span>`;
+    return match;
+  });
+}
 
 /* ---------------- allowed contest resources ---------------- */
 
@@ -180,12 +223,703 @@ idx2 = bisect.bisect_right(arr, x) # tương đương upper_bound
   },
 ];
 
+/* ---------------- markdown (problem statement) styling ---------------- */
+
+const markdownComponents: Components = {
+  h1: ({ children }) => <h2 className="mt-5 mb-3 text-[21px] font-extrabold text-(--ws-text)">{children}</h2>,
+  h2: ({ children }) => <h3 className="mt-5 mb-2.5 text-[18px] font-bold text-(--ws-text)">{children}</h3>,
+  h3: ({ children }) => <h4 className="mt-4 mb-2 text-[15.5px] font-bold text-(--ws-text)">{children}</h4>,
+  h4: ({ children }) => <h5 className="mt-3 mb-2 text-[14.5px] font-bold text-(--ws-text)">{children}</h5>,
+  p: ({ children }) => <p className="text-[14.5px] leading-7 text-(--ws-text)/90 mb-3">{children}</p>,
+  strong: ({ children }) => <strong className="font-bold text-(--ws-text)">{children}</strong>,
+  em: ({ children }) => <em className="italic">{children}</em>,
+  a: ({ children, href }) => (
+    <a href={href} target="_blank" rel="noreferrer" className="text-(--ws-accent) underline underline-offset-2 hover:no-underline">
+      {children}
+    </a>
+  ),
+  // react-markdown v10 không báo li thuộc ul hay ol → chấm tròn vẽ bằng CSS của ul, số thứ tự để ol tự hiện
+  ul: ({ children }) => (
+    <ul className="space-y-1.5 ml-1 mb-3 list-none [&>li]:relative [&>li]:pl-4 [&>li]:before:absolute [&>li]:before:left-0.5 [&>li]:before:top-[11px] [&>li]:before:h-1.5 [&>li]:before:w-1.5 [&>li]:before:rounded-full [&>li]:before:bg-(--ws-accent) [&>li]:before:content-['']">
+      {children}
+    </ul>
+  ),
+  ol: ({ children }) => <ol className="space-y-1.5 ml-5 mb-3 list-decimal marker:text-(--ws-accent) marker:font-semibold">{children}</ol>,
+  li: ({ children }) => <li className="pl-1 text-[14.5px] leading-7 text-(--ws-text)/90">{children}</li>,
+  blockquote: ({ children }) => (
+    <blockquote className="my-3 rounded-r-lg border-l-4 border-(--ws-accent) bg-(--ws-panel2)/60 py-2.5 px-4 text-[14px] leading-7 text-(--ws-text)/90 [&_p]:mb-1.5 [&_p:last-child]:mb-0">
+      {children}
+    </blockquote>
+  ),
+  hr: () => <hr className="my-5 border-(--ws-border)" />,
+  img: ({ src, alt }) => <img src={src} alt={alt} className="my-3 max-w-full rounded-lg border border-(--ws-border)" />,
+  code: ({ children, node: _node, ...props }) => (
+    <code className="px-1.5 py-0.5 rounded bg-(--ws-panel2) font-mono text-[13px] text-(--ws-accent) whitespace-pre-wrap wrap-anywhere [box-decoration-break:clone]" {...props}>
+      {children}
+    </code>
+  ),
+  pre: ({ children, node: _node, ...props }) => (
+    <pre
+      className="my-3 rounded-xl border border-(--ws-border) bg-(--ws-editor) p-4 overflow-x-auto font-mono text-[13px] leading-6 text-(--ws-text) [&_code]:bg-transparent [&_code]:p-0 [&_code]:text-inherit [&_code]:rounded-none [&_code]:whitespace-pre [&_code]:wrap-normal"
+      {...props}
+    >
+      {children}
+    </pre>
+  ),
+  table: ({ children }) => (
+    <div className="my-3 overflow-hidden rounded-lg border border-(--ws-border)">
+      <table className="w-full text-[13.5px]">{children}</table>
+    </div>
+  ),
+  thead: ({ children }) => <thead className="bg-(--ws-panel2)">{children}</thead>,
+  th: ({ children }) => <th className="text-left px-4 py-2.5 font-bold text-(--ws-text)">{children}</th>,
+  td: ({ children }) => <td className="px-4 py-2.5 border-t border-(--ws-border) text-(--ws-text)/90">{children}</td>,
+};
+
+// Câu trả lời của AI Tutor: cùng kiểu với đề bài nhưng gọn hơn cho khung hẹp
+const tutorMarkdownComponents: Components = {
+  ...markdownComponents,
+  h1: ({ children }) => <h3 className="mt-4 mb-2 text-[16px] font-bold text-(--ws-text) first:mt-0">{children}</h3>,
+  h2: ({ children }) => <h4 className="mt-4 mb-2 text-[15px] font-bold text-(--ws-text) first:mt-0">{children}</h4>,
+  h3: ({ children }) => <h5 className="mt-3 mb-1.5 text-[14px] font-bold text-(--ws-accent) first:mt-0">{children}</h5>,
+  h4: ({ children }) => <h6 className="mt-3 mb-1.5 text-[13.5px] font-bold text-(--ws-text)">{children}</h6>,
+  p: ({ children }) => <p className="text-[13.5px] leading-6 text-(--ws-text)/90 mb-2.5 last:mb-0">{children}</p>,
+  ul: ({ children }) => (
+    <ul className="space-y-1 mb-2.5 list-none [&>li]:relative [&>li]:pl-4 [&>li]:before:absolute [&>li]:before:left-0.5 [&>li]:before:top-[9px] [&>li]:before:h-1.5 [&>li]:before:w-1.5 [&>li]:before:rounded-full [&>li]:before:bg-(--ws-accent) [&>li]:before:content-['']">
+      {children}
+    </ul>
+  ),
+  ol: ({ children }) => <ol className="space-y-1 ml-5 mb-2.5 list-decimal marker:text-(--ws-accent) marker:font-semibold">{children}</ol>,
+  li: ({ children }) => <li className="pl-1 text-[13.5px] leading-6 text-(--ws-text)/90">{children}</li>,
+  code: ({ children, node: _node, ...props }) => (
+    <code className="px-1 py-0.5 rounded bg-(--ws-panel2) font-mono text-[12.5px] text-(--ws-accent) whitespace-pre-wrap wrap-anywhere" {...props}>
+      {children}
+    </code>
+  ),
+};
+
+// Bong bóng chat Leet Coach: chữ nhỏ, khoảng cách hẹp
+const chatMarkdownComponents: Components = {
+  ...tutorMarkdownComponents,
+  p: ({ children }) => <p className="text-[13px] leading-6 mb-1.5 last:mb-0">{children}</p>,
+  pre: ({ children, node: _node, ...props }) => (
+    <pre
+      className="my-2 rounded-lg border border-(--ws-border) bg-(--ws-editor) p-2.5 overflow-x-auto font-mono text-[12px] leading-5 [&_code]:bg-transparent [&_code]:p-0 [&_code]:text-inherit [&_code]:whitespace-pre"
+      {...props}
+    >
+      {children}
+    </pre>
+  ),
+};
+
+// Nhiều đề bài được dán nguyên văn từ LeetCode (hoặc gõ tay theo cùng bố cục)
+// dưới dạng text thuần, không có cú pháp markdown: "Example 1:" + các dòng
+// "Input: ...", "Output: ...", "Explanation: ...", và "Constraints:" + danh
+// sách điều kiện bên dưới. Hàm này nhận diện các khối đó và chuyển thành
+// markdown chuẩn (tiêu đề in đậm, blockquote/list, code inline cho giá trị)
+// để hiển thị đẹp như trên LeetCode, mà không đụng tới nội dung đã có sẵn
+// cú pháp markdown riêng.
+const SECTION_HEADER_RE = /^\s*(?:\*\*)?(?:Example|Ví dụ)\s+\d+\s*:?\s*(?:\*\*)?\s*$|^\s*(?:\*\*)?(?:Constraints|Ràng buộc)\s*:?\s*(?:\*\*)?\s*$/i;
+const FIELD_LABEL_RE = /^\s*(?:\*\*)?(Input|Output|Explanation|Đầu vào|Đầu ra|Giải thích)(?:\*\*)?\s*:\s*(.*)$/i;
+
+// các dòng đã là cú pháp markdown chủ đích (heading, list, blockquote, bảng,
+// code fence, hr...) thì giữ nguyên, không gộp vào đoạn văn / không tô code
+const MARKDOWN_STRUCTURAL_RE = /^\s*(#{1,6}\s|[-*+]\s|\d+[.)]\s|>|\|.*\||```|~~~|-{3,}\s*$|={3,}\s*$)/;
+
+// những từ nối câu phổ biến — nếu một "mảnh" bị ngắt dòng có chứa các từ này
+// thì đó là văn bản thường (được bọc trong thẻ in nghiêng/nhấn mạnh ở bản gốc),
+// không phải tên biến/biểu thức code, nên không tô nền code cho nó.
+const PROSE_STOPWORDS_RE =
+  /\b(a|an|the|of|and|or|is|are|was|were|be|to|in|on|at|for|with|by|from|that|this|these|those|you|your|we|our|it|its|as|if|then|else|return|given|find|each|all|any|such|which|who|whom|where|when|why|how|but|not|no|yes|can|could|should|would|will|shall|may|might|must|do|does|did|has|have|had|into|onto|than|also|only|both|either|neither|more|most|least|same|other|another|some|many|much|few|several|first|second|third|last|new|old|valid|invalid|possible|impossible|exactly|approximately|respectively|consisting|consists|consist|contain|contains|containing|represents?|represent|denotes?|denote|means?|mean|called|named|described|defined|following|above|below|output|answer|result|value|values|array|arrays|string|strings|integer|integers|number|numbers|element|elements|index|indices|length|size|case|cases|example|examples|input|inputs|note|notes)\b/i;
+
+// nhận diện 1 "mảnh" trông giống tên biến/biểu thức/code (bị bọc trong thẻ
+// <code> ở bản gốc rồi xuống dòng khi được bóc tách thành text thuần) để tô
+// thành code inline, giống cách LeetCode in đậm các biến trong đoạn mô tả.
+function looksLikeCodeToken(segment: string): boolean {
+  const s = segment.trim();
+  if (!s || PROSE_STOPWORDS_RE.test(s)) return false;
+  // 1 từ tiếng Anh thuần, khá dài → nhiều khả năng là chữ nhấn mạnh, không phải code
+  if (/^[A-Za-z]+$/.test(s) && s.length > 12) return false;
+  // định danh thuần (biến/hàm): chữ/số/gạch dưới, không khoảng trắng
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(s)) return true;
+  // số nguyên/thập phân (kể cả âm)
+  if (/^-?\d+(\.\d+)?$/.test(s)) return true;
+  // 1 token liền (không khoảng trắng) có ký tự đặc trưng của code: nums1[i], Node.val, a-b...
+  // (bỏ dấu câu cuối câu trước khi xét, để "table." không bị coi là code)
+  const core = s.replace(/[.,;:!?]+$/, '');
+  if (!/\s/.test(core) && /[.\-_[\]()]/.test(core) && /[A-Za-z0-9]/.test(core)) return true;
+  // biểu thức toán/so sánh có thể có khoảng trắng bên trong dấu ngoặc: O(log (m+n)), 1 <= n <= 100
+  if (/^[\w\s()[\]{}.,+\-*/^<>=:'"|]+$/.test(s) && /[\d()[\]{}^_<>=]/.test(s)) return true;
+  return false;
+}
+
+// Bảng dạng ASCII (đề SQL: "+----+----+", "| id | name |") bị CommonMark gộp
+// thành 1 đoạn văn nếu để nguyên → bọc các dòng bảng liên tiếp vào code fence để
+// giữ nguyên căn lề cột, hiển thị bằng font monospace và cuộn ngang khi quá rộng.
+const ASCII_TABLE_LINE_RE = /^\s*(\+[-=+]*\+|\|.*\|)\s*$/;
+function fenceAsciiTables(src: string[]): string[] {
+  const res: string[] = [];
+  let inFence: boolean = false;
+  let i = 0;
+  while (i < src.length) {
+    if (/^\s*```/.test(src[i])) {
+      // fence có sẵn do người soạn viết: không đụng vào
+      const isClosing: boolean = inFence && /^\s*```\s*$/.test(src[i]);
+      inFence = !isClosing;
+      res.push(src[i]);
+      i++;
+      continue;
+    }
+    if (!inFence && ASCII_TABLE_LINE_RE.test(src[i])) {
+      let j = i;
+      while (j < src.length && ASCII_TABLE_LINE_RE.test(src[j])) j++;
+      if (j - i >= 2) {
+        res.push('```', ...src.slice(i, j).map((l) => l.trimEnd()), '```');
+        i = j;
+        continue;
+      }
+    }
+    res.push(src[i]);
+    i++;
+  }
+  return res;
+}
+
+// Bản gốc (LeetCode) có danh sách <ul>/<li> nhưng khi bóc thành text thì mất dấu
+// đầu dòng: mỗi mục chỉ còn là 1 đoạn riêng, còn danh sách lồng nhau để lại 1 dòng
+// chỉ có ký tự TAB. Hàm này đoán lại cấu trúc danh sách ở phần mô tả phía trên
+// Example và đánh dấu dòng đầu mỗi mục bằng ký tự điều khiển (LIST_TOP / LIST_SUB),
+// để formatLeetCodeStyleExamples xuất ra "- mục" / "  - mục lồng".
+const LIST_TOP = '\u0001';
+const LIST_SUB = '\u0002';
+const TAB_ONLY_RE = /^[\t ]*\t[\t ]*$/;
+const LIST_CLOSING_RE =
+  /^(?:Given|Return|Implement|Write|Find|Note|Notes|Follow|You (?:must|are given|need|have|will)|Bạn (?:phải|được cho|cần)|Cho|Trả về|Hãy)\b/;
+function markIntroLists(src: string[]): string[] {
+  type Para = { start: number; end: number; text: string; tabAfter: boolean };
+  const paras: Para[] = [];
+  let cur: Para | null = null;
+  let stop = src.length;
+  for (let i = 0; i < src.length; i++) {
+    const l = src[i];
+    if (/^\s*(?:\*\*)?(?:Example|Ví dụ)\s+\d+|^\s*(?:\*\*)?(?:Constraints|Ràng buộc)\s*:?\s*(?:\*\*)?\s*$/i.test(l) || /^\s*```/.test(l)) {
+      stop = i;
+      break;
+    }
+    if (TAB_ONLY_RE.test(l)) {
+      if (cur) {
+        cur.tabAfter = true;
+        paras.push(cur);
+        cur = null;
+      } else if (paras.length > 0) {
+        paras[paras.length - 1].tabAfter = true;
+      }
+      continue;
+    }
+    if (l.trim() === '') {
+      if (cur) {
+        paras.push(cur);
+        cur = null;
+      }
+      continue;
+    }
+    if (!cur) cur = { start: i, end: i, text: l.trim(), tabAfter: false };
+    else {
+      cur.end = i;
+      cur.text += ` ${l.trim()}`;
+    }
+  }
+  if (cur) paras.push(cur);
+  if (paras.length === 0) return src;
+
+  const level: number[] = new Array(paras.length).fill(0);
+  const structural = (t: string) => MARKDOWN_STRUCTURAL_RE.test(t);
+  let i = 0;
+  while (i < paras.length) {
+    if (!paras[i].tabAfter || level[i] !== 0 || structural(paras[i].text)) {
+      i++;
+      continue;
+    }
+    // lùi lại lấy các mục anh em ngắn đứng ngay trước (dừng ở câu dẫn kết thúc bằng ":")
+    let s = i;
+    let steps = 0;
+    while (s > 0 && steps < 6) {
+      const prev = paras[s - 1].text;
+      if (/[:：]\s*$/.test(prev) || prev.length > 150 || structural(prev) || level[s - 1] !== 0) break;
+      s--;
+      steps++;
+    }
+    // tiến tới khi gặp đoạn kết ("Given ...", "Return ...") hoặc hết phần mô tả
+    let e = i + 1;
+    while (e < paras.length && !LIST_CLOSING_RE.test(paras[e].text) && !structural(paras[e].text)) e++;
+    // phần sau mỗi dấu TAB là mục lồng; nếu mục đó mở đầu bằng "For example" thì chỉ lồng 1 mục
+    let nested = false;
+    let nestedLeft = 0;
+    for (let k = s; k < e; k++) {
+      if (nested && paras[k].tabAfter) nested = false; // mục này tự là cha của 1 danh sách lồng mới
+      if (nestedLeft > 0) {
+        level[k] = 2;
+        nestedLeft--;
+        if (nestedLeft === 0) nested = false;
+      } else {
+        level[k] = nested ? 2 : 1;
+      }
+      if (paras[k].tabAfter && k + 1 < e) {
+        if (/^(?:For example|e\.g\.|i\.e\.|Ví dụ)/i.test(paras[k + 1].text)) nestedLeft = 1;
+        else nested = true;
+      }
+    }
+    i = e;
+  }
+
+  const out = src.slice();
+  paras.forEach((pp, idx) => {
+    if (level[idx] === 0 || pp.start >= stop) return;
+    out[pp.start] = (level[idx] === 1 ? LIST_TOP : LIST_SUB) + out[pp.start];
+  });
+  return out;
+}
+
+// Đề tiếng Việt thường được nhập "gọn" (mỗi nhãn / mỗi ràng buộc chỉ cách nhau 1 dòng),
+// trong khi đề tiếng Anh cách nhau bằng dòng trống. Chuẩn hoá về cùng 1 dạng để hai bản
+// hiển thị giống hệt nhau: mỗi Input/Output/Explanation là 1 khối riêng, mỗi ràng buộc là 1 gạch đầu dòng.
+function spreadCompactLines(lines: string[]): string[] {
+  const out: string[] = [];
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) inFence = !inFence;
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+    // nhãn Input/Output/Explanation (kèm giá trị cùng dòng) nằm sát dòng trước => tách khối
+    if (FIELD_LABEL_RE.test(line) && FIELD_LABEL_RE.exec(line)![2].trim() !== '' && out.length > 0 && out[out.length - 1].trim() !== '') {
+      out.push('');
+    }
+    out.push(line);
+    // khối Constraints viết gọn: không có dòng trống giữa các điều kiện => mỗi dòng là 1 điều kiện
+    if (/^\s*(?:\*\*)?(?:Constraints|Ràng buộc)\s*:?\s*(?:\*\*)?\s*$/i.test(line)) {
+      let j = i + 1;
+      while (j < lines.length && lines[j].trim() === '') j++;
+      let end = j;
+      while (end < lines.length && lines[end].trim() !== '') end++;
+      const block = lines.slice(j, end);
+      const compact = block.length > 1 && lines.slice(i + 1, j).length <= 1 && !block.some((b) => /^\s*```/.test(b));
+      if (compact) {
+        out.push('');
+        block.forEach((b, k) => {
+          out.push(b);
+          if (k < block.length - 1) out.push('');
+        });
+        i = end - 1;
+      }
+    }
+  }
+  return out;
+}
+
+// Lấy các mảnh code inline (nums1, m, O(log (m+n))...) từ phần văn bản thường của bản đã định dạng,
+// để tô code tương tự cho bản ngôn ngữ còn lại (bản tiếng Việt gõ thuần văn bản, không có thẻ <code>).
+function collectInlineCodeTokens(formatted: string): string[] {
+  const set = new Set<string>();
+  for (const line of formatted.split('\n')) {
+    if (/^\s*(?:>|-|\*\*)/.test(line)) continue;
+    for (const m of line.matchAll(/`([^`\n]+)`/g)) set.add(m[1]);
+  }
+  return [...set].sort((a, b) => b.length - a.length);
+}
+
+function applyInlineCodeTokens(text: string, tokens: string[]): string {
+  if (tokens.length === 0) return text;
+  const esc = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  // ranh giới theo chữ cái Unicode (có dấu tiếng Việt) để không bắt nhầm "m" trong "mảng"
+  const re = new RegExp(`(?<![\\p{L}\\p{N}_\`.\\[])(${esc.join('|')})(?![\\p{L}\\p{N}_\`\\[]|\\.\\p{L})`, 'gu');
+  return text.replace(re, '`$1`');
+}
+
+function formatLeetCodeStyleExamples(text: string, codeTokens: string[] = []): string {
+  const lines = markIntroLists(fenceAsciiTables(spreadCompactLines(text.split('\n'))));
+  const out: string[] = [];
+  // 'none' = văn bản thường, 'example' = trong khối Example (blockquote),
+  // 'constraints' = trong khối Constraints (danh sách)
+  let mode: 'none' | 'example' | 'constraints' = 'none';
+  let constraintItemAdded = false;
+  let constraintsBlankRun = 0;
+
+  // mỗi điều kiện trong Constraints cũng có thể bị bóc tách HTML làm rớt
+  // xuống nhiều dòng (phổ biến nhất: số mũ dạng "10^6" bị tách thành dòng
+  // "10" rồi dòng "6" riêng do thẻ <sup> gốc) — gom các dòng liên tiếp
+  // (không có dòng trống xen giữa) thành 1 điều kiện duy nhất thay vì mỗi
+  // dòng con lại thành 1 gạch đầu dòng riêng biệt.
+  let constraintBuffer: string[] = [];
+  const flushConstraint = () => {
+    if (constraintBuffer.length === 0) return;
+    let merged = constraintBuffer[0];
+    for (let k = 1; k < constraintBuffer.length; k++) {
+      const part = constraintBuffer[k];
+      // mảnh hiện tại chỉ là số thuần, nối tiếp ngay sau 1 số khác => đó là
+      // số mũ bị tách dòng (vd. "10" + "6" => "10^6"), nối bằng dấu "^" và
+      // không có khoảng trắng; các trường hợp còn lại nối bằng dấu cách.
+      if (/\d$/.test(merged) && /^\d+$/.test(part)) {
+        merged += `^${part}`;
+      } else {
+        merged += ` ${part}`;
+      }
+    }
+    merged = merged.replace(/\s+([.,;:!?])/g, '$1').replace(/[ \t]{2,}/g, ' ').trim();
+    out.push(`- \`${merged.replace(/`/g, "'")}\``);
+    constraintBuffer = [];
+  };
+
+  // văn bản thường (phần nội dung chính phía trên "Example") thường bị ngắt
+  // dòng rải rác ở bản gốc (mỗi biến/code nằm riêng 1 dòng do bóc tách từ thẻ
+  // <code>) — gom các dòng liên tiếp (không trống) lại thành 1 đoạn liền mạch,
+  // đồng thời tô code inline cho các mảnh trông giống biến/biểu thức.
+  let paragraphBuffer: string[] = [];
+  let listPrefix = '';
+  const flushParagraph = () => {
+    if (paragraphBuffer.length === 0) return;
+    const merged = paragraphBuffer
+      .join(' ')
+      .replace(/\s+([.,;:!?])/g, '$1')
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim()
+      // đề SQL: "id is the primary key...", "departmentId is a foreign key..." — tên
+      // cột đứng đầu câu nằm cùng dòng (không bị ngắt dòng) nên cũng cần tô code
+      .replace(
+        /(^|[.!?]\s+)(\([A-Za-z_]\w*(?:, [A-Za-z_]\w*)*\)|[A-Za-z_]\w*(?:, [A-Za-z_]\w*)*(?: and [A-Za-z_]\w*)?)(?= (?:is|are) (?:the |a |an )?(?:primary|foreign|unique)\b)/g,
+        '$1`$2`',
+      );
+    if (merged) out.push(listPrefix + applyInlineCodeTokens(merged, codeTokens));
+    listPrefix = '';
+    paragraphBuffer = [];
+  };
+
+  // hỗ trợ cả tiêu đề tiếng Anh (Example/Constraints/Input/Output/Explanation)
+  // lẫn tiếng Việt (Ví dụ/Ràng buộc/Đầu vào/Đầu ra/Giải thích), vì đề bài có
+  // thể được hiển thị ở 1 trong 2 ngôn ngữ tuỳ lựa chọn của người dùng.
+  for (let idx = 0; idx < lines.length; idx++) {
+    let line = lines[idx];
+    // dấu hiệu mục danh sách do markIntroLists gắn vào đầu dòng
+    let itemLevel = 0;
+    if (line.startsWith(LIST_TOP) || line.startsWith(LIST_SUB)) {
+      itemLevel = line.startsWith(LIST_TOP) ? 1 : 2;
+      line = line.slice(1);
+    }
+
+    // code block / bảng ASCII đã bọc fence: giữ nguyên từng dòng, không gộp
+    if (/^\s*```/.test(line)) {
+      const fenceLines: string[] = [];
+      let k = idx + 1;
+      while (k < lines.length && !/^\s*```\s*$/.test(lines[k])) {
+        fenceLines.push(lines[k]);
+        k++;
+      }
+      flushParagraph();
+      flushConstraint();
+      if (mode === 'constraints') mode = 'none';
+      const prefix = mode === 'example' ? '> ' : '';
+      if (!prefix && out.length > 0 && out[out.length - 1] !== '') out.push('');
+      out.push(`${prefix}${line.trim()}`, ...fenceLines.map((l) => prefix + l), `${prefix}\`\`\``);
+      if (!prefix) out.push('');
+      idx = k;
+      continue;
+    }
+
+    const exampleMatch =line.match(/^\s*(?:\*\*)?(?:Example|Ví dụ)\s+(\d+)\s*:?\s*(?:\*\*)?\s*$/i);
+    if (exampleMatch) {
+      flushParagraph();
+      flushConstraint();
+      out.push(`**${/ví/i.test(line) ? 'Ví dụ' : 'Example'} ${exampleMatch[1]}:**`);
+      mode = 'example';
+      continue;
+    }
+
+    const constraintsMatch = line.match(/^\s*(?:\*\*)?(?:Constraints|Ràng buộc)\s*:?\s*(?:\*\*)?\s*$/i);
+    if (constraintsMatch) {
+      flushParagraph();
+      flushConstraint();
+      out.push(`**${/ràng/i.test(line) ? 'Ràng buộc' : 'Constraints'}:**`);
+      mode = 'constraints';
+      constraintItemAdded = false;
+      constraintsBlankRun = 0;
+      continue;
+    }
+
+    const fieldMatch = line.match(FIELD_LABEL_RE);
+    if (fieldMatch) {
+      flushParagraph();
+      flushConstraint();
+      const rawLabel = fieldMatch[1];
+      const label = rawLabel.charAt(0).toUpperCase() + rawLabel.slice(1).toLowerCase();
+      const normalized = rawLabel.toLowerCase();
+      const isExplanation = normalized === 'explanation' || normalized === 'giải thích';
+      let rawValue = fieldMatch[2].trim();
+
+      // một số đề (vd. xuất từ LeetCode) để giá trị xuống (các) dòng kế tiếp
+      // thay vì ngay sau dấu ":" — gom các dòng đó lại cho tới khi gặp dòng
+      // trống hoặc một tiêu đề/field khác
+      type FieldChunk = { kind: 'text'; text: string } | { kind: 'fence'; open: string; lines: string[] };
+      let fieldChunks: FieldChunk[] | null = null;
+      if (!rawValue) {
+        let j = idx + 1;
+        // bỏ qua dòng trống ngay sau nhãn (vd. "Input:\n \nEmployee table:...")
+        while (j < lines.length && lines[j].trim() === '') j++;
+        const chunks: FieldChunk[] = [];
+        while (
+          j < lines.length &&
+          lines[j].trim() !== '' &&
+          !SECTION_HEADER_RE.test(lines[j]) &&
+          !FIELD_LABEL_RE.test(lines[j])
+        ) {
+          if (/^\s*```/.test(lines[j])) {
+            // bảng ASCII (đã được bọc fence ở bước tiền xử lý) nằm trong giá trị field
+            const open = lines[j].trim();
+            const fenceLines: string[] = [];
+            j++;
+            while (j < lines.length && !/^\s*```\s*$/.test(lines[j])) {
+              fenceLines.push(lines[j]);
+              j++;
+            }
+            j++; // bỏ dòng đóng fence
+            chunks.push({ kind: 'fence', open, lines: fenceLines });
+          } else {
+            const last = chunks[chunks.length - 1];
+            if (last && last.kind === 'text') last.text += ` ${lines[j].trim()}`;
+            else chunks.push({ kind: 'text', text: lines[j].trim() });
+            j++;
+          }
+        }
+        if (chunks.length > 0) {
+          idx = j - 1;
+          if (chunks.length === 1 && chunks[0].kind === 'text') rawValue = chunks[0].text;
+          else fieldChunks = chunks;
+        }
+      }
+
+      if (fieldChunks) {
+        // giá trị gồm bảng ASCII: hiển thị chữ mô tả + bảng (code block) trong cùng khung
+        out.push(`> **${label}:**`);
+        for (const c of fieldChunks) {
+          out.push('>');
+          if (c.kind === 'text') {
+            out.push(`> ${isExplanation ? c.text.replace(/"([^"]*)"/g, '`"$1"`') : c.text}`);
+          } else {
+            out.push(`> ${c.open}`, ...c.lines.map((l) => `> ${l}`), '> ```');
+          }
+        }
+        mode = 'example';
+        continue;
+      }
+
+      const value = isExplanation
+        ? rawValue.replace(/"([^"]*)"/g, '`"$1"`')
+        : rawValue
+          ? `\`${rawValue.replace(/`/g, "'")}\``
+          : '';
+      out.push(`> **${label}:** ${value}`);
+      mode = 'example';
+      continue;
+    }
+
+    const trimmed = line.trim();
+
+    if (mode === 'constraints') {
+      if (trimmed === '') {
+        constraintsBlankRun++;
+        // 1 dòng trống = kết thúc điều kiện hiện tại (gộp các dòng con vừa
+        // gom được thành 1 gạch đầu dòng); 2 dòng trống liên tiếp trở lên mới
+        // thực sự thoát khỏi khối Constraints (khớp với dữ liệu thực tế, nơi
+        // phần sau Constraints — nếu có — luôn cách ra bằng nhiều hơn 1 dòng
+        // trống, còn giữa 2 điều kiện chỉ cách đúng 1 dòng trống)
+        flushConstraint();
+        if (constraintItemAdded && constraintsBlankRun >= 2) mode = 'none';
+      } else {
+        constraintsBlankRun = 0;
+        // bỏ dấu đầu dòng có sẵn (-, *, •, 1.) nếu người soạn đã gõ sẵn bullet —
+        // yêu cầu có khoảng trắng theo sau để không cắt nhầm dấu "-" trong biểu
+        // thức như "-2^31 <= target <= 2^31"
+        const bulletContent = trimmed.replace(/^(?:[-*•]|\d+[.)])\s+/, '');
+        constraintBuffer.push(bulletContent);
+        constraintItemAdded = true;
+      }
+      continue;
+    }
+
+    if (mode === 'example') {
+      if (trimmed === '') {
+        mode = 'none';
+      } else {
+        // dòng tiếp nối (vd. giải thích dài xuống dòng) vẫn giữ trong cùng khối blockquote
+        out.push(`> ${trimmed}`);
+        continue;
+      }
+    }
+
+    // mode === 'none': văn bản thường phía trên khối Example đầu tiên (hoặc
+    // giữa 2 khối) — gom thành đoạn văn liền mạch, tô code cho các mảnh giống
+    // biến/biểu thức, giữ nguyên các dòng đã là cú pháp markdown chủ đích.
+    if (trimmed === '') {
+      flushParagraph();
+      if (out.length > 0 && out[out.length - 1] !== '') {
+        // giữa 2 mục danh sách liên tiếp không chèn dòng trống (giữ danh sách "chặt")
+        let nx = idx + 1;
+        while (nx < lines.length && lines[nx].trim() === '') nx++;
+        const nextIsItem = nx < lines.length && (lines[nx].startsWith(LIST_TOP) || lines[nx].startsWith(LIST_SUB));
+        if (!(nextIsItem && /^\s*- /.test(out[out.length - 1]))) out.push('');
+      }
+      continue;
+    }
+
+    if (MARKDOWN_STRUCTURAL_RE.test(line)) {
+      flushParagraph();
+      out.push(line);
+      continue;
+    }
+
+    // nhãn phần phụ như "Follow-up:" / "Note:" → in đậm (không phải code) và mở
+    // đầu 1 đoạn mới, nội dung theo sau nối liền ngay sau nhãn
+    const noteLabel = trimmed.match(/^(?:\*\*)?(Follow[- ]?up|Note|Notes|Hint)\s*:\s*(?:\*\*)?$/i);
+    if (noteLabel) {
+      flushParagraph();
+      paragraphBuffer.push(`**${noteLabel[1]}:**`);
+      continue;
+    }
+
+    if (itemLevel > 0) {
+      flushParagraph();
+      listPrefix = itemLevel === 1 ? '- ' : '  - ';
+    }
+    paragraphBuffer.push(looksLikeCodeToken(trimmed) ? `\`${trimmed.replace(/`/g, "'")}\`` : trimmed);
+  }
+  flushParagraph();
+  flushConstraint();
+
+  return out.join('\n');
+}
+
+// Đề bài có thể được nhập theo dạng song ngữ trong cùng một trường "description":
+//   [Tiếng Việt]
+//   ...nội dung tiếng Việt...
+//   ----------
+//   [English]
+//   ...nội dung tiếng Anh...
+// Hàm này tách nội dung thành 2 phần riêng để hiển thị theo ngôn ngữ người dùng chọn.
+// Nếu không khớp định dạng song ngữ (đề chỉ có 1 ngôn ngữ), trả về null — khi đó
+// UI sẽ hiển thị nguyên văn toàn bộ nội dung như cũ, không có nút chuyển đổi.
+function splitBilingualDescription(text: string): { vi: string; en: string } | null {
+  const match = text.match(
+    /\[\s*Tiếng\s*Việt\s*\]\s*\n([\s\S]*?)\n-{3,}\s*\n\s*\[\s*English\s*\]\s*\n([\s\S]*)$/i,
+  );
+  if (!match) return null;
+  return { vi: match[1].trim(), en: match[2].trim() };
+}
+
+// Làm gọn dữ liệu test mẫu: thống nhất xuống dòng, bỏ khoảng trắng thừa cuối
+// mỗi dòng (kể cả NBSP) và dòng trống đầu/cuối — giữ nguyên khoảng trắng đầu
+// dòng để bảng ASCII (đề SQL) vẫn thẳng cột.
+function tidySampleText(s: string): string {
+  return s
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((l) => l.replace(/[ \t ]+$/, ''))
+    .join('\n')
+    .replace(/^\n+|\n+$/g, '');
+}
+
+// Test case của đề SQL được lưu dưới dạng JSON {"headers": {...}, "rows": {...}}.
+// Chuyển thành bảng ASCII giống phần ví dụ trong đề để dễ đọc. Chỉ dùng để HIỂN
+// THỊ — dữ liệu gốc (JSON) vẫn là thứ được gửi đi khi chạy. Trả về null nếu
+// input không đúng định dạng này.
+function sqlJsonToTables(raw: string): string | null {
+  let obj: unknown;
+  try {
+    obj = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const { headers, rows } = obj as { headers?: unknown; rows?: unknown };
+  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return null;
+  if (!rows || typeof rows !== 'object' || Array.isArray(rows)) return null;
+
+  const fmt = (v: unknown): string => {
+    if (v === null || v === undefined) return 'NULL';
+    if (typeof v === 'object') return JSON.stringify(v);
+    return String(v);
+  };
+
+  const blocks: string[] = [];
+  for (const [name, cols] of Object.entries(headers as Record<string, unknown>)) {
+    if (!Array.isArray(cols)) return null;
+    const data = (rows as Record<string, unknown>)[name];
+    const header = cols.map(fmt);
+    const body: string[][] = (Array.isArray(data) ? data : []).map((r) =>
+      Array.isArray(r) ? r.map(fmt) : [fmt(r)],
+    );
+    const widths = header.map((h, c) => Math.max(h.length, ...body.map((r) => (r[c] ?? '').length)));
+    const border = `+${widths.map((w) => '-'.repeat(w + 2)).join('+')}+`;
+    const line = (cells: string[]) =>
+      `| ${widths.map((w, c) => (cells[c] ?? '').padEnd(w)).join(' | ')} |`;
+    blocks.push([`${name} table:`, border, line(header), border, ...body.map(line), border].join('\n'));
+  }
+  return blocks.length > 0 ? blocks.join('\n\n') : null;
+}
+
+// Output của đề SQL được lưu dưới dạng bảng ASCII ("+----+", "| id | name |").
+// Chuyển sang JSON {"columns": [...], "rows": [[...]]} để HIỂN THỊ đồng nhất với
+// Input (JSON). Chỉ dùng cho phần hiển thị — output gốc dùng để so sánh vẫn giữ
+// nguyên. Trả về null nếu không phải bảng ASCII hợp lệ.
+function asciiTableToJson(text: string): string | null {
+  const toValue = (cell: string): string | number | null => {
+    if (cell === 'NULL') return null;
+    if (/^-?(0|[1-9]\d*)(\.\d+)?$/.test(cell)) return Number(cell);
+    return cell;
+  };
+  const sepMatch = text.match(/\+(?:-+\+)+/);
+  if (!sepMatch) return null;
+  const ncols = sepMatch[0].split('+').length - 2;
+  if (ncols < 1) return null;
+  // bỏ các dòng ngăn "+----+----+", rồi tách theo dấu "|"
+  const parts = text
+    .replace(/\+(?:-+\+)+/g, ' ')
+    .split('|')
+    .map((x) => x.trim());
+  parts.shift();
+  parts.pop();
+  let rows: string[][];
+  if (text.includes('\n')) {
+    rows = text
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith('|') && l.endsWith('|'))
+      .map((l) => l.slice(1, -1).split('|').map((cell) => cell.trim()));
+  } else {
+    // output bị mất xuống dòng: các hàng liền nhau, cách nhau bởi 1 ô rỗng
+    rows = [];
+    for (let i = 0; i < parts.length; i += ncols + 1) rows.push(parts.slice(i, i + ncols));
+  }
+  if (rows.length === 0) return null;
+  const [header, ...body] = rows;
+  return JSON.stringify({ columns: header, rows: body.map((r) => r.map(toValue)) });
+}
+
 /* ---------------- types ---------------- */
 
 type LayoutMode = 'split' | 'statement' | 'editor';
 type LeftTab = 'statement' | 'submissions' | 'ai_tutor' | 'resources';
 type BottomTab = 'tests' | 'console' | 'results' | 'debug';
-interface ConsoleLine { time: string; msg: string; kind: 'info' | 'ok' | 'err' | 'sys' }
+type ViolationCode = 'TAB_HIDDEN' | 'WINDOW_BLUR' | 'FULLSCREEN_EXIT' | 'OTHER';
+
+interface ConsoleLine {
+  time: string;
+  msg: string;
+  kind: 'info' | 'ok' | 'err' | 'sys' | 'diag';
+  /** kind === 'diag': danh sách lỗi đã tách dòng/cột + văn bản gốc của trình biên dịch. */
+  diagnostics?: Diagnostic[];
+  raw?: string;
+}
 interface TestVerdict { id: number; status: 'AC' | 'WA' | 'TLE'; time: number; memory: number }
 interface AssistantMessage { id: number; role: 'user' | 'assistant'; content: string }
 interface SubmissionStatusPayload {
@@ -194,6 +928,11 @@ interface SubmissionStatusPayload {
   execution_time?: number | null;
   memory_used?: number | null;
 }
+interface SubmissionProgressPayload {
+  submission_id: string;
+  completed_tests: number;
+  total_tests: number;
+}
 
 const now = () => new Date().toLocaleTimeString('en-GB', { hour12: false });
 const MIN_BOTTOM_PANEL_HEIGHT = 44;
@@ -201,9 +940,78 @@ const DEFAULT_BOTTOM_PANEL_HEIGHT = 256;
 const COLLAPSED_BOTTOM_PANEL_HEIGHT = 48;
 const BOTTOM_RESIZE_HANDLE_HEIGHT = 6;
 
+/* ---------------- bảng lỗi kiểu "Problems" của VS Code ---------------- */
+
+function ProblemsList({ line, onJump }: { line: ConsoleLine; onJump: (d: Diagnostic) => void }) {
+  const { t } = useTranslation();
+  const [showRaw, setShowRaw] = useState(false);
+  const diags = line.diagnostics ?? [];
+  const errors = diags.filter((d) => d.severity === 'error').length;
+  const warnings = diags.filter((d) => d.severity === 'warning').length;
+
+  return (
+    <div className="my-1.5 rounded-lg border border-(--ws-border) bg-(--ws-editor) overflow-hidden animate-slide-up font-sans">
+      <div className="flex items-center gap-2 px-3 py-1.5 border-b border-(--ws-border-soft) text-[12px]">
+        <span className="font-mono text-(--ws-faint)">[{line.time}]</span>
+        <span className="font-semibold text-(--ws-text)">{line.msg}</span>
+        <span className="inline-flex items-center gap-1 text-(--ws-danger)">
+          <XCircle size={12} aria-hidden="true" /> {errors}
+        </span>
+        <span className="inline-flex items-center gap-1 text-(--ws-warn)">
+          <AlertTriangle size={12} aria-hidden="true" /> {warnings}
+        </span>
+        <div className="flex-1" />
+        {line.raw && (
+          <button
+            type="button"
+            onClick={() => setShowRaw((v) => !v)}
+            className="text-[11.5px] font-semibold text-(--ws-accent) hover:underline"
+            aria-expanded={showRaw}
+          >
+            {showRaw ? t('problemSolve.problemsHideRaw') : t('problemSolve.problemsShowRaw')}
+          </button>
+        )}
+      </div>
+      {diags.length === 0 ? (
+        <p className="px-3 py-2 text-[12px] text-(--ws-muted)">{t('problemSolve.problemsNoLocation')}</p>
+      ) : (
+        <ul>
+          {diags.map((d, k) => {
+            const Icon = d.severity === 'error' ? XCircle : d.severity === 'warning' ? AlertTriangle : Info;
+            const tone =
+              d.severity === 'error' ? 'text-(--ws-danger)' : d.severity === 'warning' ? 'text-(--ws-warn)' : 'text-(--ws-muted)';
+            return (
+              <li key={k}>
+                <button
+                  type="button"
+                  onClick={() => onJump(d)}
+                  title={t('problemSolve.problemsJumpHint')}
+                  className="w-full flex items-start gap-2 px-3 py-1.5 text-left text-[12.5px] leading-5 hover:bg-(--ws-hover) focus-visible:bg-(--ws-hover) outline-none"
+                >
+                  <Icon size={14} className={`mt-0.5 shrink-0 ${tone}`} aria-hidden="true" />
+                  <span className="flex-1 min-w-0 text-(--ws-text) wrap-anywhere">{d.message}</span>
+                  <span className="shrink-0 font-mono text-[11.5px] text-(--ws-faint)">
+                    {t('problemSolve.problemsLocation', { line: d.line, col: d.column ?? 1 })}
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {showRaw && line.raw && (
+        <pre className="m-0 px-3 py-2 border-t border-(--ws-border-soft) font-mono text-[12px] leading-5 text-(--ws-muted) whitespace-pre overflow-x-auto max-h-64">
+          {line.raw}
+        </pre>
+      )}
+    </div>
+  );
+}
+
 export default function ProblemSolve() {
   const { t, i18n } = useTranslation();
-  const currentLang = i18n.language || 'vi';
+  const currentLang = (i18n.resolvedLanguage || i18n.language || 'vi').toLowerCase();
+  const isEnglish = currentLang.startsWith('en');
   // Hỗ trợ các URL pattern:
   // - /student/problem/:id  (cũ)
   // - /student/class/:classId/homework/:homeworkId/problem/:problemId  (homework)
@@ -221,25 +1029,72 @@ export default function ProblemSolve() {
 
   const [cheatWarnings, setCheatWarnings] = useState(0);
   const [isDisqualified, setIsDisqualified] = useState(false);
-  const [isFullscreenLock, setIsFullscreenLock] = useState(false);
+  const [maxWarnings, setMaxWarnings] = useState(3);
+  // ── Lockdown (do giảng viên bật khi tạo kỳ thi) ──
+  const [lockdownEnabled, setLockdownEnabled] = useState(false);
+  const [contestModeReady, setContestModeReady] = useState(false); // đã biết kỳ thi là giám sát hay lockdown
+  const [contestEnded, setContestEnded] = useState(false);
+  const [contestEndTime, setContestEndTime] = useState<string | null>(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [lockdownLeft, setLockdownLeft] = useState(false); // đã thoát toàn màn hình giữa chừng
+  const [lockdownCodeInput, setLockdownCodeInput] = useState('');
+  const [lockdownCodeError, setLockdownCodeError] = useState('');
+  const [verifyingCode, setVerifyingCode] = useState(false);
+  const releasedKey = contestId ? `lockdown_released:${contestId}` : '';
+  const [lockdownReleased, setLockdownReleased] = useState(() => {
+    try { return !!releasedKey && sessionStorage.getItem(releasedKey) === '1'; } catch { return false; }
+  });
+  const lockdownReleasedRef = useRef(lockdownReleased);
+  const wasFullscreenRef = useRef(false);
+  const lockdownActive =
+    !!contestId && user?.role === 'student' && lockdownEnabled && !lockdownReleased && !isDisqualified && !contestEnded;
+  const lockdownActiveRef = useRef(lockdownActive);
+  lockdownActiveRef.current = lockdownActive;
+  const lockdownEnabledRef = useRef(lockdownEnabled);
+  lockdownEnabledRef.current = lockdownEnabled;
   const lastCheatReportTime = useRef(0);
-  const reportCheatRef = useRef<((reason: string) => Promise<void>) | null>(null);
+  const reportCheatRef = useRef<((reason: string, code?: ViolationCode) => Promise<void>) | null>(null);
 
   /* AI Tutor state */
   const [aiTutorHintType, setAiTutorHintType] = useState<'HINT' | 'COMPLEXITY' | 'EDGE_CASE' | 'EXPLAIN_LOGIC'>('HINT');
   const [aiTutorLoading, setAiTutorLoading] = useState(false);
   const [aiTutorResponse, setAiTutorResponse] = useState<string | null>(null);
+  const [aiMeta, setAiMeta] = useState<AiMeta | null>(null);
+  const [aiFeedback, setAiFeedback] = useState<1 | -1 | null>(null);
+  /** Bài nộp vừa chấm xong, để nút "Hỏi trợ giảng" ở tab Kết quả biết hỏi về bài nào. */
+  const [lastSubmissionId, setLastSubmissionId] = useState<string | null>(null);
 
   const resolvedId = pid ?? id;
   const navigate = useNavigate();
   const { showToast } = useToast();
   const { data: apiProblem, isLoading, error } = useProblemQuery(resolvedId);
+  // bài tập lớp đã hết hạn → student không được vào làm nữa
+  const { data: homeworkInfo } = useClassHomeworkQuery(classId, homeworkId);
+  const homeworkClosed =
+    user?.role === 'student' && !!homeworkInfo?.deadline && new Date(homeworkInfo.deadline).getTime() < Date.now();
+
+  // danh sách đề của kỳ thi → nút chuyển bài trước / bài kế tiếp ngay trên màn hình làm bài
+  const { data: contestDetail } = useQuery({
+    queryKey: ['contests', contestId, 'detail'],
+    queryFn: () => fetchContestDetail(contestId ?? ''),
+    enabled: !!contestId,
+  });
+  const contestProblems = contestDetail?.problems ?? [];
+  const contestIndex = contestProblems.findIndex((cp) => cp.problem_id === resolvedId);
+  const prevContestProblem = contestIndex > 0 ? contestProblems[contestIndex - 1] : null;
+  const nextContestProblem =
+    contestIndex >= 0 && contestIndex < contestProblems.length - 1 ? contestProblems[contestIndex + 1] : null;
+  const goToContestProblem = (targetId: string) => navigate(`/student/contest/${contestId}/problem/${targetId}`);
 
   const problemId = apiProblem?.id ?? resolvedId ?? 'unknown-problem';
+  // Nhãn kỹ năng của bài (đã duyệt). Ẩn khi đang thi để không lộ gợi ý cách giải.
+  const { data: problemSkills = [] } = useProblemSkillsQuery(contestId ? undefined : apiProblem?.id);
+  const approvedSkillCodes = problemSkills.filter((s) => s.approved).map((s) => s.code);
+  const problemIdRef = useRef<string | null>(null);
+  problemIdRef.current = apiProblem?.id ?? resolvedId ?? null;
   const problemTitle = apiProblem?.title ?? t('problemSolve.fallbackProblemTitle');
   const problemDifficulty = apiProblem?.difficulty ?? 'MEDIUM';
   const problemDescription = apiProblem?.description ?? '';
-
   const localizedTitle = useMemo(
     () => getLocalizedProblemTitle(problemTitle, currentLang),
     [problemTitle, currentLang],
@@ -248,7 +1103,19 @@ export default function ProblemSolve() {
     () => getLocalizedProblemDescription(problemDescription, currentLang),
     [problemDescription, currentLang],
   );
-
+  const bilingualDescription = useMemo(() => splitBilingualDescription(problemDescription), [problemDescription]);
+  const [descLang, setDescLang] = useState<'vi' | 'en'>(() => (isEnglish ? 'en' : 'vi'));
+  useEffect(() => {
+    setDescLang(isEnglish ? 'en' : 'vi');
+  }, [isEnglish]);
+  // bản tiếng Việt: mượn các mảnh code inline từ bản tiếng Anh để hiển thị giống hệt
+  const descCodeTokens = useMemo(
+    () => (bilingualDescription && descLang === 'vi' ? collectInlineCodeTokens(formatLeetCodeStyleExamples(bilingualDescription.en)) : []),
+    [bilingualDescription, descLang],
+  );
+  const displayedDescription = bilingualDescription
+    ? (descLang === 'vi' ? bilingualDescription.vi : bilingualDescription.en)
+    : localizedDescription || problemDescription;
   const problemPoints = useMemo(() => {
     if (problemDifficulty === 'EASY') return 100;
     if (problemDifficulty === 'HARD') return 300;
@@ -256,8 +1123,8 @@ export default function ProblemSolve() {
   }, [problemDifficulty]);
 
   const detail: ProblemDetail = useMemo(
-    () => getDetail(problemId, localizedTitle, problemPoints),
-    [problemId, localizedTitle, problemPoints],
+    () => getDetail(problemId, localizedTitle, problemPoints, isEnglish ? 'en' : 'vi'),
+    [problemId, localizedTitle, problemPoints, isEnglish],
   );
 
   const problemTimeLimit = apiProblem?.time_limit ? `${apiProblem.time_limit} ms` : detail.timeLimit;
@@ -265,12 +1132,13 @@ export default function ProblemSolve() {
 
   const getInitialSamples = useCallback(() => {
     if (apiProblem?.test_cases && apiProblem.test_cases.length > 0) {
-      const visible = apiProblem.test_cases.filter((tc) => !tc.is_hidden);
+      // Test mẫu (dùng cho "Chạy"): chỉ lấy 2 test case đầu tiên không bị ẩn
+      const visible = apiProblem.test_cases.filter((tc) => !tc.is_hidden).slice(0, 2);
       if (visible.length > 0) {
         return visible.map((tc, idx) => ({
           id: idx + 1,
-          input: tc.input,
-          output: tc.expected_output,
+          input: tidySampleText(tc.input),
+          output: tidySampleText(tc.expected_output),
           explanation: '',
         }));
       }
@@ -287,13 +1155,17 @@ export default function ProblemSolve() {
     isLoading: isLoadingSubmissions,
     isFetching: isFetchingSubmissions,
   } = useProblemSubmissionsQuery(problemId);
+  const submissionAttempts = useMemo(
+    () => attemptNumbers(problemSubmissions, () => 'me', (s) => s.created_at),
+    [problemSubmissions],
+  );
 
   const allowedLangConfigs = useMemo(
     () => getAllowedLanguagesList(apiProblem?.allowed_languages),
     [apiProblem?.allowed_languages],
   );
 
-  const [selectedLangId, setSelectedLangId] = useState<string>('CPP17');
+  const [selectedLangId, setSelectedLangId] = useState<string>('CPP11');
 
   const currentLangConfig = useMemo(
     () => getLanguageConfig(selectedLangId),
@@ -321,13 +1193,13 @@ export default function ProblemSolve() {
         setSelectedLangId(matched.id);
       }
     }
-    showToast(t('problemSolve.restoredCodeToast', { id: sub.id.slice(0, 8) }), 'success');
+    showToast(t('problemSolve.restoredCodeToast', { id: submissionAttempts.get(sub.id) ?? 1 }), 'success');
   };
 
   const [layout, setLayout] = useState<LayoutMode>('split');
   const [mobilePane, setMobilePane] = useState<'statement' | 'editor'>('statement');
-  const [showSolution, setShowSolution] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
+  const [uploadPreview, setUploadPreview] = useState<{ fileName: string; content: string } | null>(null);
   const hasDocument = typeof document !== 'undefined';
 
   /* editor state */
@@ -337,6 +1209,8 @@ export default function ProblemSolve() {
   );
   const [wrap, setWrap] = useState(false);
   const [fontSize, setFontSize] = useState(14);
+  const [tabSize, setTabSize] = useState(4);
+  const [editorTheme, setEditorTheme] = useState('auto');
   const [intelli, setIntelli] = useState(true);
   const [saveState, setSaveState] = useState<'saved' | 'unsaved' | 'saving'>('saved');
 
@@ -399,11 +1273,16 @@ export default function ProblemSolve() {
   }, []);
 
   const [samples, setSamples] = useState(() => getInitialSamples());
+  // test của đề SQL (input là JSON) → hiển thị output cũng dạng JSON cho đồng nhất
+  const displayOutput = (s: { input: string; output: string }) =>
+    (sqlJsonToTables(s.input) !== null ? asciiTableToJson(s.output) : null) ?? s.output;
   const [sampleOutputs, setSampleOutputs] = useState<Record<number, { actual: string; ok: boolean; time?: number }>>({});
   const [consoleLines, setConsoleLines] = useState<ConsoleLine[]>([]);
   const [running, setRunning] = useState(false);
   const [judging, setJudging] = useState(false);
   const [judgeProgress, setJudgeProgress] = useState(0);
+  const [completedTests, setCompletedTests] = useState(0);
+  const [totalTests, setTotalTests] = useState(0);
   const [testVerdicts, setTestVerdicts] = useState<TestVerdict[]>([]);
   const [finalVerdict, setFinalVerdict] = useState<string | null>(null);
   const [cooldownUntil, setCooldownUntil] = useState(0);
@@ -420,13 +1299,23 @@ export default function ProblemSolve() {
     },
   ]);
 
-  const taRef = useRef<HTMLTextAreaElement>(null);
-  const preRef = useRef<HTMLPreElement>(null);
-  const gutterRef = useRef<HTMLDivElement>(null);
+  const editorRef = useRef<CodeEditorHandle>(null);
+  const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const saveTimer = useRef<number | null>(null);
   const submissionSocketRef = useRef<Socket | null>(null);
   const customRunSocketRef = useRef<Socket | null>(null);
+
+  useEffect(() => {
+    const applyPreferences = (prefs: EditorPreferences) => {
+      setFontSize(prefs.fontSize);
+      setTabSize(prefs.tabSize);
+      setEditorTheme(prefs.editorTheme);
+    };
+
+    applyPreferences(readStoredEditorPreferences(user?.preferences as Record<string, unknown> | undefined));
+    return subscribeEditorPreferences(applyPreferences);
+  }, [user?.preferences]);
 
   useEffect(() => {
     return () => {
@@ -444,33 +1333,111 @@ export default function ProblemSolve() {
     joinContest(contestId)
       .then((res) => {
         if (res.cheat_warnings !== undefined) setCheatWarnings(res.cheat_warnings);
+        if (res.max_warnings !== undefined) setMaxWarnings(res.max_warnings);
+        setLockdownEnabled(!!res.lockdown_enabled);
+        if (res.end_time) {
+          setContestEndTime(res.end_time);
+          if (Date.now() >= new Date(res.end_time).getTime()) setContestEnded(true);
+        }
         if (res.is_disqualified) {
           setIsDisqualified(true);
         }
       })
       .catch((err) => {
         console.error('Không thể kiểm tra trạng thái phòng thi:', err);
-      });
+      })
+      .finally(() => setContestModeReady(true));
   }, [contestId, user?.role]);
 
-  const toggleFullscreenLock = async () => {
+  // Đồng hồ đếm ngược thời gian còn lại của kỳ thi
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!contestEndTime || contestEnded) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [contestEndTime, contestEnded]);
+  const remainingSec = contestEndTime
+    ? contestEnded
+      ? 0
+      : Math.max(0, Math.ceil((new Date(contestEndTime).getTime() - nowMs) / 1000))
+    : null;
+  const [showTimeUp, setShowTimeUp] = useState(false);
+  const formatCountdown = (sec: number) => {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${pad(h)}:${pad(m)}:${pad(s)}`;
+  };
+
+  // Hết giờ thi → tự mở khóa lockdown
+  useEffect(() => {
+    if (!contestEndTime) return;
+    const remaining = new Date(contestEndTime).getTime() - Date.now();
+    if (remaining <= 0) { setContestEnded(true); return; }
+    // Hết giờ ngay khi đang làm bài: dừng đồng hồ ở 00:00:00 và hiện thông báo
+    const timer = window.setTimeout(() => {
+      setNowMs(Date.now());
+      setContestEnded(true);
+      setShowTimeUp(true);
+    }, Math.min(remaining, 2147483000));
+    return () => window.clearTimeout(timer);
+  }, [contestEndTime]);
+
+  // Báo cho Layout ẩn sidebar + navbar khi đang lockdown
+  useEffect(() => {
+    setLockdownActive(lockdownActive);
+    return () => setLockdownActive(false);
+  }, [lockdownActive]);
+
+  // Không còn lockdown (hết giờ / bị loại / được thoát bằng mã) → thoát toàn màn hình
+  useEffect(() => {
+    if (!lockdownActive) {
+      try { (navigator as any).keyboard?.unlock?.(); } catch { /* bỏ qua */ }
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => undefined);
+    }
+  }, [lockdownActive]);
+
+  const enterLockdown = async () => {
     try {
-      if (!document.fullscreenElement) {
-        await document.documentElement.requestFullscreen();
-        setIsFullscreenLock(true);
-        showToast('Đã kích hoạt chế độ toàn màn hình F11 (Phòng thi giám sát)!', 'success');
-      } else {
-        await document.exitFullscreen();
-        setIsFullscreenLock(false);
-      }
+      await document.documentElement.requestFullscreen();
+      // Khóa phím Esc/F11/F5/F12... để không thể thoát toàn màn hình bằng bàn phím (Chrome/Edge hỗ trợ Keyboard Lock)
+      try {
+        await (navigator as any).keyboard?.lock?.(['Escape', 'F11', 'F5', 'F12', 'MetaLeft', 'MetaRight']);
+      } catch { /* trình duyệt không hỗ trợ */ }
     } catch {
-      showToast('Trình duyệt chặn toàn màn hình. Vui lòng cho phép quyền toàn màn hình.', 'error');
+      showToast(t('problemSolve.lockdownBlocked'), 'error');
     }
   };
 
-  const requestAiHint = async (type: 'HINT' | 'COMPLEXITY' | 'EDGE_CASE' | 'EXPLAIN_LOGIC' = 'HINT') => {
+  const submitLockdownCode = async () => {
+    if (!contestId || !lockdownCodeInput.trim()) return;
+    setVerifyingCode(true);
+    setLockdownCodeError('');
+    try {
+      const res = await verifyLockdownCode(contestId, lockdownCodeInput.trim());
+      if (res.valid) {
+        lockdownReleasedRef.current = true;
+        try { sessionStorage.setItem(releasedKey, '1'); } catch { /* bỏ qua */ }
+        setLockdownReleased(true);
+        setLockdownCodeInput('');
+        showToast(t('problemSolve.lockdownReleasedToast'), 'success');
+      } else {
+        setLockdownCodeError(t('problemSolve.lockdownCodeWrong'));
+      }
+    } catch (err) {
+      setLockdownCodeError(err instanceof Error ? err.message : t('problemSolve.lockdownCodeError'));
+    } finally {
+      setVerifyingCode(false);
+    }
+  };
+
+  const requestAiHint = async (
+    type: 'HINT' | 'COMPLEXITY' | 'EDGE_CASE' | 'EXPLAIN_LOGIC' = 'HINT',
+    level?: 1 | 2 | 3,
+  ) => {
     if (contestId) {
-      showToast('AI Tutor bị vô hiệu hóa trong phòng thi để đảm bảo tính công bằng!', 'error');
+      showToast(t('problemSolve.aiTutorDisabledToast'), 'error');
       return;
     }
     setAiTutorLoading(true);
@@ -483,10 +1450,13 @@ export default function ProblemSolve() {
         language: apiLang.language as any,
         hint_type: type,
         contest_id: contestId,
+        level,
       });
       setAiTutorResponse(res.response);
+      setAiMeta(res);
+      setAiFeedback(null);
     } catch (e: any) {
-      showToast(e.message || 'Không thể lấy gợi ý từ AI.', 'error');
+      showToast(e.message || t('problemSolve.aiTutorHintError'), 'error');
     } finally {
       setAiTutorLoading(false);
     }
@@ -497,19 +1467,79 @@ export default function ProblemSolve() {
     setLeftTab('ai_tutor');
     try {
       const res = await explainSubmissionError({ submission_id: submissionId });
-      setAiTutorResponse(`### 🔍 Phân tích lỗi bài nộp (#${submissionId.slice(0, 8)} - ${res.status})\n\n${res.analysis}`);
+      setAiTutorResponse(`### ${t('problemSolve.aiTutorErrorAnalysisTitle')} (#${submissionId.slice(0, 8)} - ${res.status})\n\n${res.analysis}`);
+      setAiMeta(res);
+      setAiFeedback(null);
     } catch (e: any) {
-      showToast(e.message || 'Không thể phân tích lỗi bài nộp.', 'error');
+      showToast(e.message || t('problemSolve.aiTutorExplainError'), 'error');
     } finally {
       setAiTutorLoading(false);
     }
   };
 
-  // ── Anti-cheat monitoring khi đang làm bài trong phòng thi ─────────────────────
-  useEffect(() => {
-    if (!contestId || user?.role !== 'student' || isDisqualified) return;
+  const rateAiAnswer = async (value: 1 | -1) => {
+    if (!aiMeta?.interaction_id || aiFeedback) return;
+    setAiFeedback(value);
+    try {
+      await sendAiFeedback(aiMeta.interaction_id, value);
+    } catch {
+      setAiFeedback(null);
+    }
+  };
 
-    const reportCheat = async (reason: string) => {
+  // ── Báo trạng thái trực tiếp cho màn hình giám sát của giảng viên ─────────────
+  // Gửi khi mở trang, khi chuyển tab/quay lại, khi đổi bài và nhịp 15 giây/lần.
+  // Cả chế độ Giám sát lẫn Lockdown đều gửi (giảng viên cần biết ai đang online).
+  // Lockdown đã khóa màn hình nên không báo "rời trang" (luôn gửi active), chỉ còn online/offline.
+  const presenceSocketRef = useRef<Socket | null>(null);
+  useEffect(() => {
+    if (!contestId || user?.role !== 'student' || !contestModeReady) return;
+    const socket = createSocket();
+    presenceSocketRef.current = socket;
+    const send = () => {
+      if (!socket.connected) return;
+      const away = !lockdownEnabledRef.current && (document.visibilityState === 'hidden' || !document.hasFocus());
+      socket.emit('contest_presence', {
+        contest_id: contestId,
+        state: away ? 'away' : 'active',
+        problem_id: problemIdRef.current,
+      });
+    };
+    // blur/focus đến trước khi document.hasFocus() đổi giá trị → đợi một nhịp
+    const sendSoon = () => window.setTimeout(send, 0);
+    socket.on('connect', send);
+    document.addEventListener('visibilitychange', send);
+    window.addEventListener('blur', sendSoon);
+    window.addEventListener('focus', sendSoon);
+    const heartbeat = window.setInterval(send, 15_000);
+    return () => {
+      window.clearInterval(heartbeat);
+      document.removeEventListener('visibilitychange', send);
+      window.removeEventListener('blur', sendSoon);
+      window.removeEventListener('focus', sendSoon);
+      socket.disconnect();
+      presenceSocketRef.current = null;
+    };
+  }, [contestId, user?.role, contestModeReady]);
+
+  // Đổi bài trong cùng kỳ thi → báo ngay bài mới
+  useEffect(() => {
+    const socket = presenceSocketRef.current;
+    if (!socket?.connected || !contestId || !apiProblem?.id) return;
+    socket.emit('contest_presence', {
+      contest_id: contestId,
+      state:
+        !lockdownEnabledRef.current && (document.visibilityState === 'hidden' || !document.hasFocus()) ? 'away' : 'active',
+      problem_id: apiProblem.id,
+    });
+  }, [apiProblem?.id, contestId]);
+
+  // ── Anti-cheat monitoring khi đang làm bài trong phòng thi ─────────────────────
+  // Chế độ Giám sát: ghi nhận rời màn hình/chuyển tab. Chế độ Lockdown: KHÔNG giám sát, chỉ khóa màn hình.
+  useEffect(() => {
+    if (!contestId || user?.role !== 'student' || isDisqualified || !contestModeReady) return;
+
+    const reportCheat = async (reason: string, code: ViolationCode = 'OTHER') => {
       const currentTime = Date.now();
       if (currentTime - lastCheatReportTime.current < 4000) return;
       lastCheatReportTime.current = currentTime;
@@ -519,16 +1549,21 @@ export default function ProblemSolve() {
           success: boolean;
           cheat_warnings: number;
           is_disqualified: boolean;
+          max_warnings?: number;
         }>(`/api/v1/contests/${contestId}/anti-cheat/warning`, {
           method: 'POST',
+          // Gửi kèm loại vi phạm và bài đang làm để giảng viên thấy trên màn hình giám sát
+          body: JSON.stringify({ reason: code, problem_id: problemIdRef.current }),
         });
 
         setCheatWarnings(res.cheat_warnings);
+        const max = res.max_warnings ?? 3;
+        setMaxWarnings(max);
         if (res.is_disqualified) {
           setIsDisqualified(true);
-          showToast(t('problemSolve.disqualifiedToast'), 'error');
+          showToast(t('problemSolve.disqualifiedToast', { max }), 'error');
         } else {
-          showToast(t('problemSolve.cheatWarningToast', { reason, count: res.cheat_warnings }), 'error');
+          showToast(t('problemSolve.cheatWarningToast', { reason, count: res.cheat_warnings, max }), 'error');
         }
       } catch (err: any) {
         console.error('Không thể gửi cảnh báo gian lận:', err);
@@ -538,15 +1573,21 @@ export default function ProblemSolve() {
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        reportCheat(t('problemSolve.cheatReasonTabSwitch'));
+        reportCheat(t('problemSolve.cheatReasonTabSwitch'), 'TAB_HIDDEN');
       }
     };
 
     const handleBlur = () => {
-      reportCheat(t('problemSolve.cheatReasonBlur'));
+      reportCheat(t('problemSolve.cheatReasonBlur'), 'WINDOW_BLUR');
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      // Lockdown: không cho phím Esc thoát toàn màn hình
+      if (lockdownActiveRef.current && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        return false;
+      }
       // Chặn các phím chức năng F1 đến F12
       if (/^F([1-9]|1[0-2])$/.test(e.key)) {
         e.preventDefault();
@@ -568,14 +1609,18 @@ export default function ProblemSolve() {
 
     const handleFullscreenChange = () => {
       const isNowFullscreen = !!document.fullscreenElement;
-      setIsFullscreenLock(isNowFullscreen);
-      if (!isNowFullscreen && isFullscreenLock) {
-        reportCheatRef.current?.('Thoát chế độ toàn màn hình F11');
+      setIsFullscreen(isNowFullscreen);
+      // Lockdown: nếu bị thoát toàn màn hình ngoài ý muốn thì khóa lại ngay bằng màn hình yêu cầu vào lại (không tính vi phạm)
+      if (!isNowFullscreen && wasFullscreenRef.current && lockdownActiveRef.current && !lockdownReleasedRef.current) {
+        setLockdownLeft(true);
       }
+      wasFullscreenRef.current = isNowFullscreen;
     };
 
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('blur', handleBlur);
+    if (!lockdownEnabled) {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+      window.addEventListener('blur', handleBlur);
+    }
     window.addEventListener('keydown', handleKeyDown, { capture: true });
     window.addEventListener('contextmenu', handleContextMenu);
     document.addEventListener('fullscreenchange', handleFullscreenChange);
@@ -587,7 +1632,7 @@ export default function ProblemSolve() {
       window.removeEventListener('contextmenu', handleContextMenu);
       document.removeEventListener('fullscreenchange', handleFullscreenChange);
     };
-  }, [contestId, user?.role, isDisqualified, showToast, isFullscreenLock]);
+  }, [contestId, user?.role, isDisqualified, showToast, contestModeReady, lockdownEnabled]);
 
   useEffect(() => {
     if (!cooldownUntil) {
@@ -642,7 +1687,7 @@ export default function ProblemSolve() {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [assistantMessages, showAssistant]);
 
-  const pushConsole = useCallback((msg: string, kind: ConsoleLine['kind'] = 'info') => {
+  const pushConsole = useCallback((msg: string, kind: Exclude<ConsoleLine['kind'], 'diag'> = 'info') => {
     setConsoleLines((prev) => [...prev, { time: now(), msg, kind }]);
   }, []);
 
@@ -657,32 +1702,21 @@ export default function ProblemSolve() {
     }, 700);
   };
 
-  const syncScroll = () => {
-    const ta = taRef.current;
-    if (!ta) return;
-    if (preRef.current) {
-      preRef.current.scrollTop = ta.scrollTop;
-      preRef.current.scrollLeft = ta.scrollLeft;
-    }
-    if (gutterRef.current) gutterRef.current.scrollTop = ta.scrollTop;
-  };
-
-  const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      const ta = e.currentTarget;
-      const { selectionStart: s, selectionEnd: en } = ta;
-      const next = code.slice(0, s) + '    ' + code.slice(en);
-      onCodeChange(next);
-      requestAnimationFrame(() => {
-        ta.selectionStart = ta.selectionEnd = s + 4;
-      });
-    }
-  };
+  /** Tách lỗi biên dịch/chạy, gạch chân trong khung code và in bảng lỗi kiểu VS Code ra Console. */
+  const reportCompilerOutput = useCallback(
+    (text: string, source: string) => {
+      const parsed = parseCompilerOutput(text, code);
+      setDiagnostics(parsed.diagnostics);
+      setConsoleLines((prev) => [
+        ...prev,
+        { time: now(), msg: source, kind: 'diag', diagnostics: parsed.diagnostics, raw: parsed.raw },
+      ]);
+      return parsed;
+    },
+    [code],
+  );
 
   /* -------- real custom run via API + Socket -------- */
-  const LANG_API: Record<Lang, string> = { cpp: 'CPP', python: 'PYTHON', java: 'JAVA' };
-
   const runOneSample = (
     socket: Socket,
     sessionId: string,
@@ -695,8 +1729,19 @@ export default function ProblemSolve() {
         if (payload.session_id !== sessionId) return;
         window.clearTimeout(timeout);
         socket.off('custom_run_result', handler);
-        // webhook emits 'stdout', fallback to 'output' then 'stderr'
-        const raw = (payload.stdout ?? payload.output ?? payload.stderr ?? '(no output)').trim();
+        // Ưu tiên stdout; nếu rỗng (lỗi biên dịch / lỗi chạy) thì hiện stderr kèm trạng thái
+        // để người dùng thấy nguyên nhân thay vì "Got:" trống.
+        const out = (payload.stdout ?? payload.output ?? '').trim();
+        const err = (payload.stderr ?? '').trim();
+        const failed = !!payload.status && payload.status !== 'OK' && payload.status !== 'ACCEPTED';
+        const raw =
+          out !== ''
+            ? out
+            : err !== ''
+              ? `${failed ? `[${payload.status}] ` : ''}${err}`
+              : failed
+                ? `[${payload.status}]`
+                : '(no output)';
         resolve({ output: raw, time: payload.execution_time ?? undefined, ok: payload.status === 'OK' || payload.status === 'ACCEPTED' });
       };
       socket.on('custom_run_result', handler);
@@ -710,6 +1755,7 @@ export default function ProblemSolve() {
     setRunning(true);
     setBottomTab('console');
     setConsoleLines([]);
+    setDiagnostics([]);
     setSampleOutputs({});
     pushConsole(`$ run --lang ${currentLangConfig.name} (${currentLangConfig.compiler}) --samples ${samples.length}`, 'sys');
 
@@ -754,6 +1800,13 @@ export default function ProblemSolve() {
         setSampleOutputs({ ...newOutputs });
         if (isCorrect) {
           pushConsole(`Test ${i + 1}: OK${result.time !== undefined ? ` (${result.time}ms)` : ''}`, 'ok');
+        } else if (/^\[[A-Z_]+\]/.test(result.output)) {
+          // Lỗi biên dịch / lỗi chạy: hiện bảng lỗi có dòng, cột thay vì một dòng chữ dài.
+          const status = /^\[([A-Z_]+)\]/.exec(result.output)?.[1] ?? 'ERROR';
+          pushConsole(`Test ${i + 1}: ${status.replace(/_/g, ' ')}`, 'err');
+          reportCompilerOutput(result.output, `Test ${i + 1}`);
+          // Lỗi biên dịch thì các test sau cũng lỗi y hệt, dừng luôn cho đỡ chờ.
+          if (status === 'COMPILE_ERROR') break;
         } else {
           pushConsole(`Test ${i + 1}: WRONG ANSWER`, 'err');
           pushConsole(`  Expected: ${expected.slice(0, 100)}${expected.length > 100 ? '…' : ''}`, 'info');
@@ -781,15 +1834,19 @@ export default function ProblemSolve() {
     setJudging(true);
     setBottomTab('console');
     setConsoleLines([]);
+    setDiagnostics([]);
     setFinalVerdict(null);
     setTestVerdicts([]);
     setJudgeProgress(0);
+    setCompletedTests(0);
+    setTotalTests(0);
     pushConsole(`$ judge --submit ${detail.code} --lang ${currentLangConfig.name} (${currentLangConfig.compiler})`, 'sys');
     pushConsole(t('problemSolve.consoleSubmitting'), 'info');
     let submissionId: string;
+    let totalTestCases = 0;
     try {
       const apiLang = mapVersionToApi(selectedLangId);
-      const response = await apiFetch<{ submission_id: string }>('/api/v1/submissions', {
+      const response = await apiFetch<{ submission_id: string; total_test_cases: number }>('/api/v1/submissions', {
         method: 'POST',
         body: JSON.stringify({
           problem_id: problemId,
@@ -797,9 +1854,12 @@ export default function ProblemSolve() {
           language_version: apiLang.language_version,
           source_code: code,
           contest_id: contestId || undefined,
+          homework_id: homeworkId || undefined,
         }),
       });
       submissionId = response.submission_id;
+      totalTestCases = response.total_test_cases;
+      setTotalTests(totalTestCases);
       if (!submissionId) {
         throw new Error(t('problemSolve.submissionIdMissingError'));
       }
@@ -847,6 +1907,7 @@ export default function ProblemSolve() {
       submissionSocketRef.current = null;
     }, 60000);
 
+    setLastSubmissionId(submissionId);
     socket.on('connect', () => {
       socket.emit('join_submission', { submission_id: submissionId });
       pushConsole(t('problemSolve.consoleSocketConnected', { id: submissionId.slice(0, 8) }), 'info');
@@ -855,20 +1916,46 @@ export default function ProblemSolve() {
     socket.on('submission_status_changed', (payload: SubmissionStatusPayload) => {
       const status = payload.status.toUpperCase();
       const verdict = terminalVerdicts[status];
-      setJudgeProgress(verdict ? 100 : status === 'IN_QUEUE' ? 35 : 15);
       pushConsole(t('problemSolve.consoleSubmissionStatus', { status }), verdict === 'AC' ? 'ok' : verdict ? 'err' : 'info');
 
       if (!verdict) return;
 
+      setJudgeProgress(100);
+      setCompletedTests((current) => Math.max(current, totalTestCases));
       queryClient.invalidateQueries({ queryKey: ['submissions', 'problem', problemId] });
       queryClient.invalidateQueries({ queryKey: ['submissions'] });
 
       window.clearTimeout(watchdogTimer);
       setFinalVerdict(verdict);
-      setBottomTab('results');
+      if (verdict === 'CE' || verdict === 'RTE') {
+        // Lấy thông báo lỗi của test đầu tiên để chỉ ra dòng lỗi; ở lại tab Console để xem.
+        void fetchSubmissionDetail(submissionId)
+          .then((detail) => {
+            const out = detail.test_results?.find((r) => r.actual_output)?.actual_output;
+            if (out) reportCompilerOutput(`[${status}] ${out}`, `Submission ${submissionId.slice(0, 8)}`);
+          })
+          .catch(() => undefined);
+      } else {
+        setBottomTab('results');
+      }
       setJudging(false);
       socket.disconnect();
       submissionSocketRef.current = null;
+    });
+
+    socket.on('submission_progress', (payload: SubmissionProgressPayload) => {
+      if (payload.submission_id !== submissionId) return;
+      const completed = Math.min(payload.completed_tests, payload.total_tests);
+      const percent = payload.total_tests > 0
+        ? Math.round((completed / payload.total_tests) * 100)
+        : 0;
+      setCompletedTests(completed);
+      setTotalTests(payload.total_tests);
+      setJudgeProgress(percent);
+      pushConsole(
+        `Judge progress: ${completed}/${payload.total_tests} tests (${percent}%)`,
+        'info',
+      );
     });
 
     socket.on('connect_error', (err) => {
@@ -891,53 +1978,52 @@ export default function ProblemSolve() {
     }
   };
 
-  const pasteIntoEditor = async () => {
-    try {
-      const text = await navigator.clipboard.readText();
-      if (text) onCodeChange(code + text);
-    } catch {
-      pushConsole(t('problemSolve.consoleClipboardError'), 'err');
-    }
-  };
-
   const uploadFile = (file: File) => {
     const reader = new FileReader();
     reader.onload = () => {
-      onCodeChange(String(reader.result ?? ''));
+      const normalized = String(reader.result ?? '').replace(/\r\n?/g, '\n');
+      setUploadPreview({ fileName: file.name, content: normalized });
       const name = file.name.toLowerCase();
-      let matched = allowedLangConfigs.find((l) => name.endsWith(l.extension));
+      let matched = allowedLangConfigs.find((language) => name.endsWith(language.extension));
       if (!matched) {
         if (name.endsWith('.cpp') || name.endsWith('.cc')) {
-          matched = allowedLangConfigs.find((l) => l.category === 'CPP');
+          matched = allowedLangConfigs.find((language) => language.category === 'CPP');
         } else if (name.endsWith('.py')) {
-          matched = allowedLangConfigs.find((l) => l.category === 'PYTHON');
+          matched = allowedLangConfigs.find((language) => language.category === 'PYTHON');
         } else if (name.endsWith('.java')) {
-          matched = allowedLangConfigs.find((l) => l.category === 'JAVA');
+          matched = allowedLangConfigs.find((language) => language.category === 'JAVA');
         } else if (name.endsWith('.c')) {
-          matched = allowedLangConfigs.find((l) => l.category === 'C');
+          matched = allowedLangConfigs.find((language) => language.category === 'C');
         } else if (name.endsWith('.go')) {
-          matched = allowedLangConfigs.find((l) => l.category === 'GO');
+          matched = allowedLangConfigs.find((language) => language.category === 'GO');
         } else if (name.endsWith('.js') || name.endsWith('.ts')) {
-          matched = allowedLangConfigs.find((l) => l.category === 'NODE');
+          matched = allowedLangConfigs.find((language) => language.category === 'NODE');
         }
       }
       if (matched) {
         setSelectedLangId(matched.id);
-        showToast(`Đã nhận diện tệp mã nguồn: ${matched.name}`, 'info');
+        showToast(`Detected source file language: ${matched.name}`, 'info');
       }
     };
     reader.readAsText(file);
+  };
+
+  const confirmUploadPreview = () => {
+    if (!uploadPreview) return;
+    onCodeChange(uploadPreview.content);
+    setUploadPreview(null);
   };
 
   const downloadStatement = () => {
     const text = detail.sections
       .map((s) => `${s.heading ? `## ${s.heading}\n` : ''}${(s.paragraphs ?? []).join('\n')}${(s.bullets ?? []).map((b) => `\n- ${b}`).join('')}`)
       .join('\n\n');
-    const markdown = problemDescription ? `${problemDescription}\n\n${text}` : text;
-    const blob = new Blob([`# ${problemTitle} (${detail.code})\n\n${markdown}`], { type: 'text/markdown' });
+    const statementDesc = localizedDescription || problemDescription;
+    const markdown = statementDesc ? `${statementDesc}\n\n${text}` : text;
+    const blob = new Blob([`# ${localizedTitle || problemTitle} (${detail.code})\n\n${markdown}`], { type: 'text/markdown' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `${detail.code}.md`;
+    a.download = `${detail.code}_${isEnglish ? 'EN' : 'VI'}.md`;
     a.click();
     URL.revokeObjectURL(a.href);
   };
@@ -978,7 +2064,6 @@ export default function ProblemSolve() {
   const solved = false;
 
   const lineCount = code.split('\n').length;
-  const highlighted = useMemo(() => highlightCode(code), [code]);
 
   const diffChip =
     problemDifficulty === 'EASY'
@@ -998,6 +2083,23 @@ export default function ProblemSolve() {
             <div className="h-112 rounded-2xl border border-(--ws-border) bg-(--ws-panel) animate-pulse" />
             <div className="h-112 rounded-2xl border border-(--ws-border) bg-(--ws-panel) animate-pulse" />
           </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (homeworkClosed) {
+    return (
+      <div className="flex-1 flex items-center justify-center h-full bg-(--ws-bg) text-(--ws-text) px-6">
+        <div className="max-w-lg w-full rounded-3xl border border-(--ws-border) bg-(--ws-panel) p-8 text-center shadow-sm">
+          <h1 className="text-2xl font-bold">{t('problemSolve.homeworkClosedTitle')}</h1>
+          <p className="mt-3 text-sm text-(--ws-muted)">{t('problemSolve.homeworkClosedSubtitle')}</p>
+          <button
+            onClick={() => navigate(`/student/class/${classId}/homework/${homeworkId}`)}
+            className="mt-6 px-5 py-2 rounded-xl bg-(--ws-accent) text-(--ws-on-accent) text-sm font-semibold"
+          >
+            {t('problemSolve.homeworkClosedBack')}
+          </button>
         </div>
       </div>
     );
@@ -1030,12 +2132,12 @@ export default function ProblemSolve() {
   return (
     <div className="flex-1 flex flex-col min-h-0 h-full text-(--ws-text)">
       {/* problem header */}
-        <div className="flex items-center gap-3 px-4 py-3 border-b border-(--ws-border) bg-(--ws-panel) flex-wrap">
-          {/* Back button */}
-          {classId && homeworkId ? (
+        <div className="flex items-center gap-3 px-4 py-3 border-b border-(--ws-border) bg-(--ws-panel) flex-wrap md:flex-nowrap min-w-0">
+          {/* Back button (ẩn khi đang lockdown) */}
+          {!lockdownActive && (classId && homeworkId ? (
             <button
               onClick={() => navigate(`/student/class/${classId}/homework/${homeworkId}`)}
-              className="flex items-center gap-1 text-[12px] text-(--ws-muted) hover:text-(--ws-text) transition-colors mr-1"
+              className="flex items-center gap-1 text-[12px] text-(--ws-muted) hover:text-(--ws-text) transition-colors mr-1 shrink-0 whitespace-nowrap"
               title={t('problemSolve.backToProblemsTitle')}
             >
               ← {t('problemSolve.backToProblems')}
@@ -1043,60 +2145,103 @@ export default function ProblemSolve() {
           ) : (
             <button
               onClick={() => navigate(-1)}
-              className="flex items-center gap-1 text-[12px] text-(--ws-muted) hover:text-(--ws-text) transition-colors mr-1"
+              className="flex items-center gap-1 text-[12px] text-(--ws-muted) hover:text-(--ws-text) transition-colors mr-1 shrink-0 whitespace-nowrap"
               title={t('problemSolve.backToListTitle')}
             >
               ← {t('studentContest.back')}
             </button>
-          )}
-          <span className="text-[11px] font-bold tracking-wider px-2.5 py-1 rounded-md bg-(--ws-accent-soft) text-(--ws-accent)">
-            {detail.code}
-          </span>
-          <h1 className="text-[17px] font-bold">{localizedTitle}</h1>
-          <span className={`text-[12px] font-semibold px-2 py-0.5 rounded-md ${diffChip}`}>{problemDifficulty === 'EASY' ? t('problemForm.easy') : problemDifficulty === 'MEDIUM' ? t('problemForm.medium') : t('problemForm.hard')}</span>
+          ))}
+          <h1 className="text-[17px] font-bold min-w-0 truncate" title={localizedTitle}>{localizedTitle}</h1>
+          <span className={`shrink-0 whitespace-nowrap text-[12px] font-semibold px-2 py-0.5 rounded-md ${diffChip}`}>{problemDifficulty === 'EASY' ? t('problemForm.easy') : problemDifficulty === 'MEDIUM' ? t('problemForm.medium') : t('problemForm.hard')}</span>
           {contestId && (
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 shrink-0">
+              {contestModeReady && lockdownEnabled ? (
+                lockdownActive ? (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      value={lockdownCodeInput}
+                      onChange={(e) => { setLockdownCodeInput(e.target.value.toUpperCase()); setLockdownCodeError(''); }}
+                      onKeyDown={(e) => { if (e.key === 'Enter') void submitLockdownCode(); }}
+                      maxLength={12}
+                      placeholder={t('problemSolve.lockdownCodePlaceholder')}
+                      className="w-32 px-2.5 py-1 rounded-md border border-(--ws-border) bg-(--ws-editor) text-center font-mono text-[12px] tracking-[0.2em] text-(--ws-text) placeholder:tracking-normal placeholder:text-(--ws-faint) focus:outline-none focus:ring-2 focus:ring-(--ws-accent)"
+                    />
+                    <button
+                      onClick={() => void submitLockdownCode()}
+                      disabled={verifyingCode || !lockdownCodeInput.trim()}
+                      className="px-3 py-1 rounded-md bg-(--ws-accent) text-(--ws-on-accent) text-[12px] font-semibold hover:bg-(--ws-accent-strong) disabled:opacity-50 transition-colors"
+                    >
+                      {t('problemSolve.lockdownCodeSubmit')}
+                    </button>
+                    {lockdownCodeError && <span className="text-[11px] text-(--ws-danger)">{lockdownCodeError}</span>}
+                  </div>
+                ) : (
+                  <span className="text-[11px] font-semibold px-2.5 py-1 rounded-md border bg-(--ws-panel2) text-(--ws-text) border-(--ws-border)">
+                    <Unlock size={12} className="inline-block align-[-2px] mr-1" aria-hidden="true" />{t('problemSolve.lockdownEndedBadge')}
+                  </span>
+                )
+              ) : contestModeReady && (
               <span className={`flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-md border ${
                 isDisqualified
-                  ? 'bg-red-100 text-red-800 border-red-300'
+                  ? 'bg-(--ws-danger-soft) text-(--ws-danger) border-(--ws-danger)/35'
                   : cheatWarnings > 0
-                  ? 'bg-amber-100 text-amber-800 border-amber-300 animate-pulse'
-                  : 'bg-purple-100 text-purple-800 border-purple-200'
+                  ? 'bg-(--ws-warn-soft) text-(--ws-warn) border-(--ws-warn)/35 animate-pulse'
+                  : 'bg-(--ws-info-soft) text-(--ws-info) border-(--ws-info)/35'
               }`}>
-                🛡️ {isDisqualified ? t('problemSolve.cheatDisqualifiedBadge') : cheatWarnings > 0 ? t('problemSolve.cheatWarningBadge', { count: cheatWarnings }) : t('problemSolve.onlineExamBadge')}
+                <ShieldCheck size={12} className="inline-block align-[-2px] mr-1" aria-hidden="true" />{isDisqualified ? t('problemSolve.cheatDisqualifiedBadge') : cheatWarnings > 0 ? t('problemSolve.cheatWarningBadge', { count: cheatWarnings, max: maxWarnings }) : t('problemSolve.onlineExamBadge')}
               </span>
-              <button
-                onClick={toggleFullscreenLock}
-                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold border transition-all ${
-                  isFullscreenLock
-                    ? 'bg-purple-900/30 text-purple-200 border-purple-500 shadow-sm animate-pulse'
-                    : 'bg-(--ws-panel2) text-(--ws-muted) border-(--ws-border) hover:border-purple-400 hover:text-(--ws-text)'
-                }`}
-                title="Chế độ toàn màn hình giám sát thi cử (F11 Lockdown)"
-              >
-                <Monitor size={12} />
-                {isFullscreenLock ? '🔒 Đang khóa F11' : '🖥️ Bật F11 Lockdown'}
-              </button>
+              )}
+              {remainingSec !== null && (
+                <span
+                  className={`flex items-center gap-1.5 text-[12px] font-mono font-bold px-2.5 py-1 rounded-md border tabular-nums ${
+                    remainingSec === 0
+                      ? 'bg-(--ws-border) text-(--ws-text) border-(--ws-border)'
+                      : remainingSec <= 300
+                        ? 'bg-(--ws-danger-soft) text-(--ws-danger) border-(--ws-danger)/35 animate-pulse'
+                        : 'bg-(--ws-ok-soft) text-(--ws-ok) border-(--ws-ok)/35'
+                  }`}
+                  title={t('problemSolve.countdownTitle')}
+                >
+                  ⏱ {remainingSec === 0 ? t('problemSolve.countdownEnded') : formatCountdown(remainingSec)}
+                </span>
+              )}
             </div>
           )}
           {solved && (
-            <span className="flex items-center gap-1 text-[12px] font-semibold text-(--ws-ok)">
+            <span className="flex items-center gap-1 text-[12px] font-semibold text-(--ws-ok) shrink-0 whitespace-nowrap">
               <CheckCircle2 size={14} /> {t('studentHomework.completed')}
             </span>
           )}
-          <div className="flex-1" />
+          <div className="ml-auto flex items-center gap-3 shrink-0">
+          {contestId && contestIndex >= 0 && contestProblems.length > 1 && (
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => prevContestProblem && goToContestProblem(prevContestProblem.problem_id)}
+                disabled={!prevContestProblem}
+                title={prevContestProblem ? `${t('problemSolve.prevProblem')}: ${prevContestProblem.problem.title}` : t('problemSolve.prevProblem')}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-(--ws-border) text-[12.5px] font-medium text-(--ws-muted) hover:text-(--ws-accent) hover:border-(--ws-accent) transition-colors disabled:opacity-40 disabled:pointer-events-none"
+              >
+                <ChevronLeft size={14} /> {t('problemSolve.prevProblem')}
+              </button>
+              <span className="px-1.5 text-[12.5px] font-semibold text-(--ws-muted) tabular-nums">
+                {contestIndex + 1}/{contestProblems.length}
+              </span>
+              <button
+                onClick={() => nextContestProblem && goToContestProblem(nextContestProblem.problem_id)}
+                disabled={!nextContestProblem}
+                title={nextContestProblem ? `${t('problemSolve.nextProblem')}: ${nextContestProblem.problem.title}` : t('problemSolve.nextProblem')}
+                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-(--ws-border) text-[12.5px] font-medium text-(--ws-muted) hover:text-(--ws-accent) hover:border-(--ws-accent) transition-colors disabled:opacity-40 disabled:pointer-events-none"
+              >
+                {t('problemSolve.nextProblem')} <ChevronRight size={14} />
+              </button>
+            </div>
+          )}
           <button
             onClick={() => setShowGuide(true)}
             className="p-2 rounded-lg border border-(--ws-border) text-(--ws-muted) hover:text-(--ws-accent) hover:border-(--ws-accent) transition-colors"
             title={t("problemSolve.usageGuide")}
           >
             <HelpCircle size={15} />
-          </button>
-          <button
-            onClick={() => setShowSolution(true)}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-(--ws-border) text-[12.5px] font-medium text-(--ws-muted) hover:text-(--ws-text) hover:border-(--ws-accent) transition-colors"
-          >
-            <Eye size={14} /> {t('problemSolve.viewSolution')}
           </button>
           <div className="flex items-center rounded-lg border border-(--ws-border) overflow-hidden">
             {([['split', <Columns size={14} key="c" />], ['statement', <FileText size={14} key="f" />], ['editor', <Code size={14} key="e" />]] as [LayoutMode, React.ReactNode][]).map(([mode, icon]) => (
@@ -1110,12 +2255,7 @@ export default function ProblemSolve() {
               </button>
             ))}
           </div>
-          <button
-            onClick={() => setShowAssistant((v) => !v)}
-            className={`hidden lg:flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-[12.5px] font-medium transition-colors ${showAssistant ? 'border-(--ws-accent) text-(--ws-accent) bg-(--ws-accent-soft)' : 'border-(--ws-border) text-(--ws-muted) hover:text-(--ws-text) hover:border-(--ws-accent)'}`}
-          >
-            <MessageCircle size={14} /> {showAssistant ? t('problemSolve.hideAssistant') : t('problemSolve.openAssistant')}
-          </button>
+          </div>
         </div>
 
         {/* mobile pane switch */}
@@ -1144,7 +2284,7 @@ export default function ProblemSolve() {
                 }`}
               >
                 {/* Left Pane Navigation Tabs */}
-                <div className="flex items-center gap-1 px-4 border-b border-(--ws-border) bg-(--ws-panel) shrink-0 overflow-x-auto">
+                <div className="flex items-stretch gap-1 px-4 min-h-[52px] border-b border-(--ws-border) bg-(--ws-panel) shrink-0 overflow-x-auto">
                   <button
                     onClick={() => setLeftTab('statement')}
                     className={`flex items-center gap-2 px-3.5 py-2.5 text-[12.5px] font-semibold border-b-2 transition-all whitespace-nowrap ${
@@ -1181,8 +2321,8 @@ export default function ProblemSolve() {
                     }`}
                   >
                     <Sparkles size={14} />
-                    <span>AI Tutor</span>
-                    {contestId && <span className="text-[9.5px] px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 font-bold">Khóa khi thi</span>}
+                    <span>{t('problemSolve.aiTutorTab')}</span>
+                    {contestId && <span className="text-[9.5px] px-1.5 py-0.2 rounded bg-(--ws-warn-soft) text-(--ws-warn) font-bold">{t('problemSolve.aiTutorLockedBadge')}</span>}
                   </button>
                   <button
                     onClick={() => setLeftTab('resources')}
@@ -1193,8 +2333,8 @@ export default function ProblemSolve() {
                     }`}
                   >
                     <BookOpen size={14} />
-                    <span>Tài liệu cho phép</span>
-                    {contestId && <span className="text-[9.5px] px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 font-bold">Hợp lệ</span>}
+                    <span>{t('problemSolve.allowedResourcesTab')}</span>
+                    {contestId && <span className="text-[9.5px] px-1.5 py-0.2 rounded bg-(--ws-ok-soft) text-(--ws-ok) font-bold">{t('problemSolve.allowedBadge')}</span>}
                   </button>
                 </div>
 
@@ -1218,28 +2358,38 @@ export default function ProblemSolve() {
                         </div>
                       </div>
 
-                      <button
-                        onClick={downloadStatement}
-                        className="mt-5 flex items-center gap-1.5 text-[13px] font-medium text-(--ws-accent) hover:underline"
-                      >
-                        <Download size={14} /> {t('problemSolve.downloadOriginal')}
-                      </button>
-
                       <h2 className="mt-6 mb-5 text-[26px] font-extrabold leading-tight">{localizedTitle}</h2>
-
-                      {localizedDescription && (
-                        <div className="mb-7 rounded-xl border border-(--ws-border) bg-(--ws-panel) p-5">
-                          <ReactMarkdown>{localizedDescription}</ReactMarkdown>
+                      {!contestId && approvedSkillCodes.length > 0 && (
+                        <div className="-mt-2 mb-5 flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-semibold text-(--ws-muted)">{t('skills.chips.trains')}</span>
+                          <SkillChips codes={approvedSkillCodes} max={6} size="md" linkBase={user?.role === 'instructor' ? '/instructor/problems' : '/student/problems'} />
                         </div>
                       )}
 
-                      {detail.sections.map((sec, i) => (
+                      {displayedDescription && (
+                        <div className="mb-7 rounded-xl border border-(--ws-border) bg-(--ws-panel) p-6">
+                          <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownComponents}>
+                            {formatLeetCodeStyleExamples(displayedDescription, descCodeTokens)}
+                          </ReactMarkdown>
+                        </div>
+                      )}
+
+                      {/* bảng "Ràng buộc" (thời gian/bộ nhớ…) đã được hiển thị ở phần đầu trang nên không lặp lại */}
+                      {detail.sections.filter((sec) => !sec.table).map((sec, i) => (
                         <div key={i} className="mb-7">
                           {sec.heading && <h3 className="text-[19px] font-bold mb-3">{sec.heading}</h3>}
                           {sec.paragraphs?.map((p, j) => (
                             <p key={j} className="text-[14.5px] leading-7 text-(--ws-text)/90 mb-2">{p}</p>
                           ))}
-                          {sec.bullets && (
+                          {sec.bullets && /^(?:Đầu vào|Input)$/i.test(sec.heading ?? '') && (
+                            // phần "Đầu vào": hiển thị như đoạn văn thường, không dấu chấm tròn / thụt lề
+                            <>
+                              {sec.bullets.map((b, j) => (
+                                <p key={j} className="text-[14.5px] leading-7 text-(--ws-text)/90 mb-2">{b}</p>
+                              ))}
+                            </>
+                          )}
+                          {sec.bullets && !/^(?:Đầu vào|Input)$/i.test(sec.heading ?? '') && (
                             <ul className="space-y-2 ml-1">
                               {sec.bullets.map((b, j) => (
                                 <li key={j} className="flex gap-2.5 text-[14.5px] leading-7">
@@ -1273,20 +2423,16 @@ export default function ProblemSolve() {
                         </div>
                       ))}
 
-                      {/* samples in statement */}
-                      <h3 className="text-[19px] font-bold mb-3">{t('problemSolve.examplesTitle')}</h3>
-                      {detail.samples.map((s, i) => (
-                        <div key={i} className="mb-4 grid grid-cols-2 gap-3">
-                          <div className="rounded-lg border border-(--ws-border) bg-(--ws-panel) overflow-hidden">
-                            <p className="px-3 py-1.5 text-[10.5px] font-bold uppercase tracking-widest text-(--ws-faint) bg-(--ws-panel2)">Input</p>
-                            <pre className="px-3 py-2.5 text-[13px] font-mono whitespace-pre-wrap">{s.input}</pre>
-                          </div>
-                          <div className="rounded-lg border border-(--ws-border) bg-(--ws-panel) overflow-hidden">
-                            <p className="px-3 py-1.5 text-[10.5px] font-bold uppercase tracking-widest text-(--ws-faint) bg-(--ws-panel2)">Output</p>
-                            <pre className="px-3 py-2.5 text-[13px] font-mono whitespace-pre-wrap">{s.output}</pre>
-                          </div>
-                        </div>
-                      ))}
+                      {/* Tải đề gốc: đặt cuối đề để không chen giữa phần giới hạn và tiêu đề */}
+                      <div className="mt-2 pt-5 border-t border-(--ws-border)">
+                        <button
+                          type="button"
+                          onClick={downloadStatement}
+                          className="inline-flex items-center gap-1.5 min-h-9 text-[13px] font-medium text-(--ws-accent) hover:underline"
+                        >
+                          <Download size={14} aria-hidden="true" /> {t('problemSolve.downloadOriginal')}
+                        </button>
+                      </div>
                     </div>
                   )}
 
@@ -1334,21 +2480,21 @@ export default function ProblemSolve() {
                             const isCe = statusUpper === 'COMPILE_ERROR' || statusUpper === 'CE';
 
                             const badgeClass = isAc
-                              ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                              ? 'bg-(--ws-ok-soft) text-(--ws-ok) border-(--ws-ok)/35'
                               : isWa
-                              ? 'bg-rose-100 text-rose-800 border-rose-300'
+                              ? 'bg-(--ws-danger-soft) text-(--ws-danger) border-(--ws-danger)/35'
                               : isTle
-                              ? 'bg-amber-100 text-amber-800 border-amber-300'
+                              ? 'bg-(--ws-warn-soft) text-(--ws-warn) border-(--ws-warn)/35'
                               : isCe
-                              ? 'bg-blue-100 text-blue-800 border-blue-300'
-                              : 'bg-orange-100 text-orange-800 border-orange-300';
+                              ? 'bg-(--ws-info-soft) text-(--ws-info) border-(--ws-info)/35'
+                              : 'bg-(--ws-warn-soft) text-(--ws-warn) border-(--ws-warn)/35';
 
                             const badgeIcon = isAc ? (
-                              <CheckCircle2 size={13} className="text-emerald-700" />
+                              <CheckCircle2 size={13} className="text-(--ws-ok)" />
                             ) : isWa ? (
-                              <XCircle size={13} className="text-rose-700" />
+                              <XCircle size={13} className="text-(--ws-danger)" />
                             ) : (
-                              <Clock size={13} className="text-amber-700" />
+                              <Clock size={13} className="text-(--ws-warn)" />
                             );
 
                             return (
@@ -1369,8 +2515,8 @@ export default function ProblemSolve() {
                                         {badgeIcon}
                                         {sub.status}
                                       </span>
-                                      <span className="text-[11px] font-mono uppercase px-2 py-0.5 rounded bg-(--ws-panel2) text-(--ws-muted) font-semibold">
-                                        {sub.language_version || sub.language}
+                                      <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-(--ws-panel2) text-(--ws-muted) font-semibold">
+                                        {formatLanguageName(sub.language, sub.language_version)}
                                       </span>
                                     </div>
                                     <span className="text-xs text-(--ws-muted) flex items-center gap-1">
@@ -1384,17 +2530,17 @@ export default function ProblemSolve() {
                                       {t('problemSolve.executionTimeLabel')} <strong className="text-(--ws-text)">{sub.execution_time != null ? `${sub.execution_time} ms` : '—'}</strong>
                                     </span>
                                     <span>
-                                      {t('problemSolve.memoryUsedLabel')} <strong className="text-(--ws-text)">{sub.memory_used != null ? `${(sub.memory_used / 1024).toFixed(1)} MB` : '—'}</strong>
+                                      {t('problemSolve.memoryUsedLabel')} <strong className="text-(--ws-text)">{sub.memory_used != null ? `${sub.memory_used.toFixed(1)} MB` : '—'}</strong>
                                     </span>
                                   </div>
 
                                   {sub.instructor_score != null && (
-                                    <div className="flex flex-col gap-1 text-xs bg-amber-50 border border-amber-200 text-amber-900 p-2.5 rounded-lg">
+                                    <div className="flex flex-col gap-1 text-xs bg-(--ws-warn-soft) border border-(--ws-warn)/35 text-(--ws-warn) p-2.5 rounded-lg">
                                       <div className="flex items-center gap-1.5 font-bold">
                                         <span>{t('problemSolve.instructorScoreLabel', { score: sub.instructor_score })}</span>
                                       </div>
                                       {sub.instructor_feedback && (
-                                        <p className="text-[11px] text-amber-800 italic bg-white/70 p-1.5 rounded border border-amber-100">
+                                        <p className="text-[11px] text-(--ws-warn) italic bg-(--ws-panel)/70 p-1.5 rounded border border-(--ws-warn)/35">
                                           "{sub.instructor_feedback}"
                                         </p>
                                       )}
@@ -1411,7 +2557,7 @@ export default function ProblemSolve() {
                                     </button>
                                     <button
                                       onClick={() => restoreCodeFromSubmission(sub)}
-                                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-(--ws-accent) text-white text-xs font-semibold hover:opacity-90 transition-opacity"
+                                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-(--ws-accent) text-(--ws-on-accent) text-xs font-semibold hover:opacity-90 transition-opacity"
                                       title={t('problemSolve.loadIntoEditorTitle')}
                                     >
                                       <ClipboardPaste size={13} />
@@ -1420,10 +2566,10 @@ export default function ProblemSolve() {
                                     {!isAc && !contestId && (
                                       <button
                                         onClick={() => requestExplainError(sub.id)}
-                                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-purple-300 bg-purple-50 text-purple-800 text-xs font-semibold hover:bg-purple-100 transition-colors"
-                                        title="Nhờ AI phân tích nguyên nhân lỗi và gợi ý sửa"
+                                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-(--ws-accent) text-(--ws-accent) text-xs font-semibold hover:bg-(--ws-accent-soft) transition-colors"
+                                        title="Nhờ AI phân tích nguyên nhân lỗi"
                                       >
-                                        <Sparkles size={13} className="text-purple-600" />
+                                        <Sparkles size={13} />
                                         <span>Hỏi AI về lỗi</span>
                                       </button>
                                     )}
@@ -1442,7 +2588,7 @@ export default function ProblemSolve() {
                                   {isInspecting && (
                                     <div className="mt-2 rounded-lg bg-(--ws-panel2) p-3 border border-(--ws-border) overflow-hidden">
                                       <div className="flex items-center justify-between text-[11px] text-(--ws-muted) mb-2 pb-1.5 border-b border-(--ws-border)">
-                                        <span>{t('problemSolve.submissionSourceHeader', { id: sub.id.slice(0, 8), lang: sub.language })}</span>
+                                        <span>{t('problemSolve.submissionSourceHeader', { id: submissionAttempts.get(sub.id) ?? 1, lang: formatLanguageName(sub.language, sub.language_version) })}</span>
                                         <span>{t('problemSolve.lineCountSuffix', { count: sub.source_code.split('\n').length })}</span>
                                       </div>
                                       <pre className="text-xs font-mono text-(--ws-text) overflow-x-auto whitespace-pre p-1">
@@ -1462,16 +2608,16 @@ export default function ProblemSolve() {
                   {leftTab === 'ai_tutor' && (
                     <div className="p-6 max-w-3xl">
                       {contestId ? (
-                        <div className="rounded-2xl border border-amber-300 bg-amber-50/70 p-8 text-center text-amber-900 shadow-sm">
-                          <div className="w-16 h-16 rounded-full bg-amber-200/80 flex items-center justify-center mx-auto mb-4 text-2xl">
-                            🛡️
+                        <div className="rounded-2xl border border-(--ws-warn)/35 bg-(--ws-warn-soft)/70 p-8 text-center text-(--ws-warn) shadow-sm">
+                          <div className="w-16 h-16 rounded-full bg-(--ws-warn-soft)/80 flex items-center justify-center mx-auto mb-4 text-2xl">
+                            <ShieldAlert size={28} className="inline-block align-[-2px]" aria-hidden="true" />
                           </div>
-                          <h3 className="font-bold text-lg mb-2">AI Tutor bị vô hiệu hóa trong phòng thi</h3>
-                          <p className="text-xs text-amber-800/90 max-w-md mx-auto leading-relaxed mb-4">
-                            Để đảm bảo tính nghiêm túc và công bằng của kỳ thi trực tuyến, toàn bộ tính năng trợ lý AI đã được tự động khóa đối với bài toán này.
+                          <h3 className="font-bold text-lg mb-2">{t('problemSolve.aiTutorDisabledTitle')}</h3>
+                          <p className="text-xs text-(--ws-warn)/90 max-w-md mx-auto leading-relaxed mb-4">
+                            {t('problemSolve.aiTutorDisabledDesc')}
                           </p>
-                          <p className="text-xs font-semibold text-amber-900">
-                            Vui lòng chuyển qua tab <strong>"Đề bài"</strong> hoặc <strong>"Tài liệu cho phép"</strong> để làm bài.
+                          <p className="text-xs font-semibold text-(--ws-warn)">
+                            {t('problemSolve.aiTutorDisabledHint', { statement: t('problemSolve.statementTab'), resources: t('problemSolve.allowedResourcesTab') })}
                           </p>
                         </div>
                       ) : (
@@ -1479,10 +2625,10 @@ export default function ProblemSolve() {
                           <div>
                             <div className="flex items-center gap-2 mb-1">
                               <Sparkles size={20} className="text-(--ws-accent)" />
-                              <h2 className="text-lg font-bold text-(--ws-text)">AI Tutor & Trợ lý học tập</h2>
+                              <h2 className="text-lg font-bold text-(--ws-text)">{t('problemSolve.aiTutorHeading')}</h2>
                             </div>
                             <p className="text-xs text-(--ws-muted)">
-                              Gợi ý tư duy thuật toán, phân tích độ phức tạp và hỗ trợ gỡ lỗi mà không làm hộ bài giải.
+                              {t('problemSolve.aiTutorSubtitle')}
                             </p>
                           </div>
 
@@ -1497,8 +2643,8 @@ export default function ProblemSolve() {
                                   : 'border-(--ws-border) bg-(--ws-panel) hover:border-(--ws-accent) text-(--ws-text)'
                               }`}
                             >
-                              <p className="text-xs font-bold mb-0.5">💡 Gợi ý tư duy</p>
-                              <p className="text-[11px] text-(--ws-muted)">Hướng tiếp cận</p>
+                              <p className="text-xs font-bold mb-0.5">{t('problemSolve.aiHintTitle')}</p>
+                              <p className="text-[11px] text-(--ws-muted)">{t('problemSolve.aiHintSub')}</p>
                             </button>
                             <button
                               onClick={() => requestAiHint('COMPLEXITY')}
@@ -1509,8 +2655,8 @@ export default function ProblemSolve() {
                                   : 'border-(--ws-border) bg-(--ws-panel) hover:border-(--ws-accent) text-(--ws-text)'
                               }`}
                             >
-                              <p className="text-xs font-bold mb-0.5">⏱️ Độ phức tạp</p>
-                              <p className="text-[11px] text-(--ws-muted)">Thời gian & Bộ nhớ</p>
+                              <p className="text-xs font-bold mb-0.5">{t('problemSolve.aiComplexityTitle')}</p>
+                              <p className="text-[11px] text-(--ws-muted)">{t('problemSolve.aiComplexitySub')}</p>
                             </button>
                             <button
                               onClick={() => requestAiHint('EDGE_CASE')}
@@ -1521,8 +2667,8 @@ export default function ProblemSolve() {
                                   : 'border-(--ws-border) bg-(--ws-panel) hover:border-(--ws-accent) text-(--ws-text)'
                               }`}
                             >
-                              <p className="text-xs font-bold mb-0.5">⚠️ Edge Cases</p>
-                              <p className="text-[11px] text-(--ws-muted)">Trường hợp đặc biệt</p>
+                              <p className="text-xs font-bold mb-0.5">{t('problemSolve.aiEdgeTitle')}</p>
+                              <p className="text-[11px] text-(--ws-muted)">{t('problemSolve.aiEdgeSub')}</p>
                             </button>
                             <button
                               onClick={() => requestAiHint('EXPLAIN_LOGIC')}
@@ -1533,8 +2679,8 @@ export default function ProblemSolve() {
                                   : 'border-(--ws-border) bg-(--ws-panel) hover:border-(--ws-accent) text-(--ws-text)'
                               }`}
                             >
-                              <p className="text-xs font-bold mb-0.5">🧠 Logic bài toán</p>
-                              <p className="text-[11px] text-(--ws-muted)">Giải thích đề</p>
+                              <p className="text-xs font-bold mb-0.5">{t('problemSolve.aiLogicTitle')}</p>
+                              <p className="text-[11px] text-(--ws-muted)">{t('problemSolve.aiLogicSub')}</p>
                             </button>
                           </div>
 
@@ -1543,35 +2689,95 @@ export default function ProblemSolve() {
                             {aiTutorLoading ? (
                               <div className="flex-1 flex flex-col items-center justify-center py-12 text-(--ws-muted)">
                                 <Loader2 size={28} className="animate-spin text-(--ws-accent) mb-3" />
-                                <p className="text-xs font-medium">AI đang suy nghĩ gợi ý cho bạn...</p>
+                                <p className="text-xs font-medium">{t('problemSolve.aiTutorThinking')}</p>
                               </div>
                             ) : aiTutorResponse ? (
                               <div>
                                 <div className="flex items-center justify-between pb-3 mb-4 border-b border-(--ws-border) text-xs">
                                   <span className="font-bold flex items-center gap-1.5 text-(--ws-accent)">
-                                    <Sparkles size={14} /> Phản hồi từ AI Tutor
+                                    <Sparkles size={14} /> {t('problemSolve.aiTutorResponseTitle')}
                                   </span>
                                   <button
                                     onClick={() => {
                                       navigator.clipboard?.writeText(aiTutorResponse);
-                                      showToast('Đã sao chép phản hồi!', 'success');
+                                      showToast(t('problemSolve.aiTutorCopied'), 'success');
                                     }}
                                     className="p-1 rounded hover:bg-(--ws-panel2) text-(--ws-muted) hover:text-(--ws-text)"
-                                    title="Sao chép"
+                                    title={t('problemSolve.aiTutorCopy')}
                                   >
                                     <Copy size={13} />
                                   </button>
                                 </div>
-                                <div className="prose prose-sm max-w-none text-(--ws-text) leading-relaxed">
-                                  <ReactMarkdown>{aiTutorResponse}</ReactMarkdown>
+                                <div className="text-(--ws-text)">
+                                  <ReactMarkdown remarkPlugins={[remarkGfm]} components={tutorMarkdownComponents}>
+                                    {aiTutorResponse}
+                                  </ReactMarkdown>
                                 </div>
+                                {aiMeta && (
+                                  <div className="mt-4 pt-3 border-t border-(--ws-border) flex flex-wrap items-center gap-2 text-[12px]">
+                                    {aiMeta.level && (
+                                      <span className="px-2 py-0.5 rounded-md bg-(--ws-accent-soft) text-(--ws-accent) font-semibold">
+                                        {t('problemSolve.aiLevelLabel', { level: aiMeta.level, defaultValue: 'Gợi ý mức {{level}}/3' })}
+                                      </span>
+                                    )}
+                                    {aiMeta.context && (
+                                      <span className="px-2 py-0.5 rounded-md bg-(--ws-panel2) text-(--ws-muted)">
+                                        {aiMeta.context === 'homework'
+                                          ? t('problemSolve.aiContextHomework', 'Bài tập có điểm: gợi ý mở dần')
+                                          : t('problemSolve.aiContextPractice', 'Luyện tập: giải thích đầy đủ')}
+                                      </span>
+                                    )}
+                                    {aiMeta.source === 'template' && (
+                                      <span className="px-2 py-0.5 rounded-md bg-(--ws-panel2) text-(--ws-muted)">
+                                        {t('problemSolve.aiTemplateNote', 'Gợi ý soạn sẵn (AI chưa sẵn sàng)')}
+                                      </span>
+                                    )}
+                                    {aiMeta.next_level_available && aiMeta.level && aiMeta.level < 3 && (
+                                      <button
+                                        onClick={() => requestAiHint(aiTutorHintType, (aiMeta.level! + 1) as 2 | 3)}
+                                        disabled={aiTutorLoading}
+                                        className="min-h-9 px-3 rounded-lg border border-(--ws-accent) text-(--ws-accent) font-semibold hover:bg-(--ws-accent-soft) disabled:opacity-50"
+                                      >
+                                        {t('problemSolve.aiNextLevel', 'Gợi ý rõ hơn')}
+                                      </button>
+                                    )}
+                                    <span className="flex-1" />
+                                    {typeof aiMeta.remaining_quota === 'number' && (
+                                      <span className="text-(--ws-muted)">
+                                        {t('problemSolve.aiQuotaLeft', { count: aiMeta.remaining_quota, defaultValue: 'Còn {{count}} lượt hỏi hôm nay' })}
+                                      </span>
+                                    )}
+                                    {aiMeta.interaction_id && (
+                                      <span className="flex items-center gap-1" role="group" aria-label={t('problemSolve.aiRateLabel', 'Câu trả lời có hữu ích không?')}>
+                                        <button
+                                          onClick={() => rateAiAnswer(1)}
+                                          disabled={aiFeedback !== null}
+                                          aria-pressed={aiFeedback === 1}
+                                          aria-label={t('problemSolve.aiRateUp', 'Hữu ích')}
+                                          className={`w-9 h-9 flex items-center justify-center rounded-lg border ${aiFeedback === 1 ? 'border-(--ws-accent) text-(--ws-accent) bg-(--ws-accent-soft)' : 'border-(--ws-border) text-(--ws-muted) hover:text-(--ws-text)'}`}
+                                        >
+                                          <ThumbsUp size={14} />
+                                        </button>
+                                        <button
+                                          onClick={() => rateAiAnswer(-1)}
+                                          disabled={aiFeedback !== null}
+                                          aria-pressed={aiFeedback === -1}
+                                          aria-label={t('problemSolve.aiRateDown', 'Không hữu ích')}
+                                          className={`w-9 h-9 flex items-center justify-center rounded-lg border ${aiFeedback === -1 ? 'border-(--ws-danger) text-(--ws-danger)' : 'border-(--ws-border) text-(--ws-muted) hover:text-(--ws-text)'}`}
+                                        >
+                                          <ThumbsDown size={14} />
+                                        </button>
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
                               </div>
                             ) : (
                               <div className="flex-1 flex flex-col items-center justify-center py-10 text-center text-(--ws-muted)">
                                 <Sparkles size={32} className="text-(--ws-muted) opacity-50 mb-3" />
-                                <p className="text-xs font-semibold text-(--ws-text) mb-1">Cần gợi ý mà không bị lộ đáp án?</p>
+                                <p className="text-xs font-semibold text-(--ws-text) mb-1">{t('problemSolve.aiTutorEmptyTitle')}</p>
                                 <p className="text-[11.5px] max-w-xs text-(--ws-muted)">
-                                  Chọn một mục ở trên để nhận hướng dẫn tư duy từng bước cho bài toán này.
+                                  {t('problemSolve.aiTutorEmptyDesc')}
                                 </p>
                               </div>
                             )}
@@ -1585,13 +2791,13 @@ export default function ProblemSolve() {
                     <div className="p-6 max-w-3xl space-y-6">
                       <div>
                         <div className="flex items-center gap-2 mb-1">
-                          <BookOpen size={20} className="text-emerald-600" />
-                          <h2 className="text-lg font-bold text-(--ws-text)">Tài liệu & Thư viện cho phép</h2>
+                          <BookOpen size={20} className="text-(--ws-ok)" />
+                          <h2 className="text-lg font-bold text-(--ws-text)">{t('problemSolve.resourcesHeading')}</h2>
                         </div>
                         <p className="text-xs text-(--ws-muted)">
                           {contestId
-                            ? 'Tài liệu tra cứu hợp lệ trong kỳ thi. Bạn được phép tham khảo tại đây mà không vi phạm quy chế.'
-                            : 'Sổ tay tra cứu cú pháp và cấu trúc dữ liệu chuẩn cho C++, Python, Java.'}
+                            ? t('problemSolve.resourcesDescContest')
+                            : t('problemSolve.resourcesDescNormal')}
                         </p>
                       </div>
 
@@ -1626,62 +2832,79 @@ export default function ProblemSolve() {
             {/* ---- editor pane ---- */}
             {(layout !== 'statement') && (
               <section
-                className={`min-w-0 bg-(--ws-editor) ${
+                className={`@container min-w-0 bg-(--ws-editor) ${
                   layout === 'split'
                     ? `${mobilePane === 'editor' ? 'flex' : 'hidden'} md:flex md:w-1/2 flex-col`
                     : 'flex w-full flex-col'
                 }`}
               >
               {/* editor toolbar */}
-              <div className="flex items-center gap-2 px-3 py-2 border-b border-(--ws-border) flex-wrap">
-                <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 px-3 py-2 min-h-[52px] border-b border-(--ws-border) flex-nowrap overflow-hidden">
+                {!contestId && (
+                  <div className="hidden @[520px]:flex items-center rounded-lg border border-(--ws-border) overflow-hidden shrink-0 whitespace-nowrap text-[12.5px] font-semibold">
+                    <button className="px-2.5 py-1.5 bg-(--ws-accent-soft) text-(--ws-accent)">{t('problemSolve.writeCode')}</button>
+                    <label className="px-2.5 py-1.5 text-(--ws-muted) hover:text-(--ws-text) cursor-pointer whitespace-nowrap">
+                      {t('problemSolve.uploadFile')}
+                      <input
+                        type="file"
+                        accept={allowedLangConfigs.map((language) => language.extension).join(',') + ',.txt'}
+                        className="hidden"
+                        onChange={(e) => {
+                          if (e.target.files?.[0]) uploadFile(e.target.files[0]);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+                )}
+                <div className="flex items-center gap-1.5 shrink-0">
                   <select
                     value={selectedLangId}
                     onChange={(e) => setSelectedLangId(e.target.value)}
-                    className="px-2.5 py-1.5 bg-(--ws-panel2) border border-(--ws-border) rounded-lg text-[12.5px] font-semibold text-(--ws-text) focus:outline-none focus:border-(--ws-accent) cursor-pointer"
+                    aria-label={t('problemSolve.languageLabel')}
+                    className="w-[124px] px-1.5 py-1.5 bg-(--ws-panel2) border border-(--ws-border) rounded-lg text-[12px] font-semibold text-(--ws-text) focus:outline-none focus:border-(--ws-accent) cursor-pointer"
                   >
-                    {allowedLangConfigs.map((l) => (
-                      <option key={l.id} value={l.id}>
-                        {l.name} — {l.compiler}
+                    {allowedLangConfigs.map((language) => (
+                      <option key={language.id} value={language.id}>
+                        {getLanguageLabel(language)}
                       </option>
                     ))}
                   </select>
                   {apiProblem?.allowed_languages && apiProblem.allowed_languages.length > 0 && (
                     <span
-                      className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-md bg-amber-500/10 border border-amber-500/25 text-amber-500 text-[11px] font-medium"
-                      title="Bài tập này có cấu hình giới hạn ngôn ngữ được phép"
+                      className="hidden @[820px]:inline-flex items-center gap-1 px-2 py-1 rounded-md bg-(--ws-warn)/10 border border-(--ws-warn)/25 text-(--ws-warn) text-[11px] font-medium"
+                      title="This problem restricts allowed languages"
                     >
-                      <Lock size={11} /> Giới hạn {allowedLangConfigs.length} ngôn ngữ
+                      <Lock size={11} /> Allowed: {allowedLangConfigs.length} languages
                     </span>
                   )}
                 </div>
-                <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-(--ws-border) text-[12.5px] text-(--ws-muted) cursor-pointer hover:text-(--ws-text)">
-                  <input type="checkbox" checked={wrap} onChange={(e) => setWrap(e.target.checked)} className="accent-(--ws-accent)" />
-                  {t('problemSolve.wordWrap')}
+                <label
+                  className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg border border-(--ws-border) text-[12.5px] text-(--ws-muted) cursor-pointer hover:text-(--ws-text) whitespace-nowrap shrink-0"
+                  title={t('problemSolve.wordWrap')}
+                >
+                  <input type="checkbox" checked={wrap} onChange={(e) => setWrap(e.target.checked)} className="accent-(--ws-accent)" aria-label={t('problemSolve.wordWrap')} />
+                  <span className="hidden @[640px]:inline">{t('problemSolve.wordWrap')}</span>
+                  <WrapText size={13} className="@[640px]:hidden" aria-hidden="true" />
                 </label>
                 <button
                   onClick={() => onCodeChange(currentLangConfig.template)}
-                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-(--ws-border) text-[12.5px] text-(--ws-muted) hover:text-(--ws-text) transition-colors"
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-(--ws-border) text-[12.5px] text-(--ws-muted) hover:text-(--ws-text) transition-colors whitespace-nowrap shrink-0"
+                  title={t('problemSolve.resetCode')}
                 >
-                  <RotateCcw size={13} /> {t('problemSolve.resetCode')}
+                  <RotateCcw size={13} aria-hidden="true" /> <span className="hidden @[720px]:inline">{t('problemSolve.resetCode')}</span>
                 </button>
                 <select
                   value={fontSize}
                   onChange={(e) => setFontSize(+e.target.value)}
-                  className="px-2 py-1.5 bg-(--ws-panel2) border border-(--ws-border) rounded-lg text-[12.5px] focus:outline-none"
+                  aria-label={t('problemSolve.fontSizeLabel')}
+                  className="hidden @[580px]:block shrink-0 px-1.5 py-1.5 bg-(--ws-panel2) border border-(--ws-border) rounded-lg text-[12.5px] focus:outline-none"
                 >
                   {[12, 13, 14, 16, 18].map((s) => <option key={s} value={s}>{s}px</option>)}
                 </select>
 
-                <div className="flex-1" />
-                <button onClick={pasteIntoEditor} className="hidden lg:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-(--ws-accent) hover:bg-(--ws-accent-soft) transition-colors">
-                  <ClipboardPaste size={13} /> {t('problemSolve.pasteIn')}
-                </button>
-                <label className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12.5px] font-semibold text-(--ws-accent) bg-(--ws-accent-soft)/30 border border-(--ws-accent)/25 hover:bg-(--ws-accent-soft) transition-colors cursor-pointer">
-                  <Upload size={13} /> {t('problemSolve.uploadBtn')}
-                  <input type="file" accept={allowedLangConfigs.map((l) => l.extension).join(',') + ',.txt'} className="hidden" onChange={(e) => e.target.files?.[0] && uploadFile(e.target.files[0])} />
-                </label>
-                <span className={`text-[11.5px] ${saveState === 'saved' ? 'text-(--ws-faint)' : 'text-(--ws-warn)'}`}>
+                <div className="flex-1 min-w-0" />
+                <span className={`shrink-0 text-[11.5px] whitespace-nowrap ${saveState === 'saved' ? 'text-(--ws-faint)' : 'text-(--ws-warn)'}`}>
                   {saveState === 'saved' ? t('problemSolve.saved') : saveState === 'saving' ? t('problemSolve.saving') : t('problemSolve.unsaved')}
                 </span>
               </div>
@@ -1694,50 +2917,30 @@ export default function ProblemSolve() {
                     onClick={() => setIntelli(!intelli)}
                     className={`relative w-9 h-5 rounded-full transition-colors ${intelli ? 'bg-(--ws-accent)' : 'bg-(--ws-border)'}`}
                   >
-                    <span className={`absolute top-0.5 w-4 h-4 bg-white rounded-full transition-all ${intelli ? 'left-[18px]' : 'left-0.5'}`} />
+                    <span className={`absolute top-0.5 w-4 h-4 bg-(--ws-panel) rounded-full transition-all ${intelli ? 'left-[18px]' : 'left-0.5'}`} />
                   </button>
                 </label>
                 {intelli && (
                   <span className="text-[11px] text-(--ws-faint) hidden sm:block">
-                    {t('problemSolve.lineCount', { count: lineCount })} • {t('problemSolve.charCount', { count: code.length })} • {currentLangConfig.name}
+                    {t('problemSolve.lineCount', { count: lineCount })} • {t('problemSolve.charCount', { count: code.length })} • {getLanguageLabel(currentLangConfig)}
                   </span>
                 )}
               </div>
 
               {/* code area */}
-              <div ref={codeAreaRef} className="relative flex-1 min-h-0 overflow-hidden" style={{ fontSize }}>
-                {/* gutter */}
-                <div
-                  ref={gutterRef}
-                  className="absolute left-0 top-0 bottom-0 w-12 overflow-hidden py-3 text-right pr-3 select-none font-mono leading-6 text-(--ws-gutter)"
-                  aria-hidden
-                >
-                  {Array.from({ length: lineCount }, (_, i) => (
-                    <div key={i}>{i + 1}</div>
-                  ))}
-                </div>
-                {/* highlight layer */}
-                <pre
-                  ref={preRef}
-                  aria-hidden
-                  className={`absolute inset-0 left-12 m-0 py-3 pr-4 font-mono leading-6 pointer-events-none overflow-hidden text-(--ws-text) ${
-                    wrap ? 'whitespace-pre-wrap wrap-break-word' : 'whitespace-pre'
-                  }`}
-                  dangerouslySetInnerHTML={{ __html: highlighted + '\n' }}
-                />
-                {/* textarea */}
-                <textarea
-                  ref={taRef}
+              <div ref={codeAreaRef} className="relative flex-1 min-h-0 overflow-hidden bg-(--ws-editor)">
+                <CodeEditor
+                  ref={editorRef}
                   value={code}
-                  onChange={(e) => onCodeChange(e.target.value)}
-                  onScroll={syncScroll}
-                  onKeyDown={onKeyDown}
-                  spellCheck={false}
-                  autoCapitalize="off"
-                  autoCorrect="off"
-                  className={`ws-editor-scroll absolute inset-0 left-12 w-[calc(100%-3rem)] h-full py-3 pr-4 bg-transparent font-mono leading-6 resize-none outline-none text-transparent caret-(--ws-accent) selection:bg-(--ws-accent-soft) ${
-                    wrap ? 'whitespace-pre-wrap wrap-break-word' : 'whitespace-pre overflow-auto'
-                  }`}
+                  onChange={onCodeChange}
+                  language={currentLangConfig.monacoLang || 'cpp'}
+                  fontSize={fontSize}
+                  tabSize={tabSize}
+                  editorTheme={editorTheme}
+                  wordWrap={wrap}
+                  suggestions={intelli}
+                  diagnostics={diagnostics}
+                  ariaLabel={t('problemSolve.editorAriaLabel')}
                 />
               </div>
 
@@ -1759,8 +2962,8 @@ export default function ProblemSolve() {
                 className="border-t border-(--ws-border) bg-(--ws-panel) flex flex-col shrink-0 overflow-hidden"
                 style={{ height: bottomPanelOpen ? bottomHeight : COLLAPSED_BOTTOM_PANEL_HEIGHT }}
               >
-                <div className={`flex items-center gap-1 px-3 ${bottomPanelOpen ? 'pt-2 border-b border-(--ws-border-soft)' : 'h-12'}`}>
-                  {bottomPanelOpen && ([
+                <div className={`flex items-center gap-0.5 px-3 ${bottomPanelOpen ? 'pt-2 border-b border-(--ws-border-soft)' : 'h-12'}`}>
+                  {([
                     ['tests', t('problemSolve.tabSamples'), <FlaskConical size={13} key="i" />],
                     ['console', t('problemSolve.consoleTab'), <Terminal size={13} key="i" />],
                     ['results', t('problemSolve.tabResults'), <CheckCircle2 size={13} key="i" />],
@@ -1768,34 +2971,45 @@ export default function ProblemSolve() {
                   ] as [BottomTab, string, React.ReactNode][]).map(([tab, label, icon]) => (
                     <button
                       key={tab}
-                      onClick={() => setBottomTab(tab)}
-                      className={`flex items-center gap-1.5 px-3 py-2 text-[12.5px] font-semibold border-b-2 -mb-px transition-colors ${
+                      onClick={() => {
+                        setBottomTab(tab);
+                        if (!bottomPanelOpen) {
+                          setBottomHeight(DEFAULT_BOTTOM_PANEL_HEIGHT);
+                          setBottomPanelOpen(true);
+                        }
+                      }}
+                      className={`flex items-center gap-1.5 px-2 py-2 text-[12.5px] font-semibold border-b-2 -mb-px transition-colors whitespace-nowrap shrink-0 ${
                         bottomTab === tab
                           ? 'text-(--ws-accent) border-(--ws-accent)'
                           : 'text-(--ws-muted) border-transparent hover:text-(--ws-text)'
                       }`}
                     >
-                      {icon} {label}
+                      <span className="inline-flex">{icon}</span>{label}
+                      {tab === 'console' && diagnostics.some((d) => d.severity === 'error') && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-(--ws-danger)/15 text-(--ws-danger)">
+                          {diagnostics.filter((d) => d.severity === 'error').length}
+                        </span>
+                      )}
                       {tab === 'results' && finalVerdict && (
-                        <span className={`text-[10px] px-1.5 py-0.5 rounded ${finalVerdict === 'AC' ? 'bg-(--ws-accent-soft) text-(--ws-ok)' : 'bg-red-500/15 text-(--ws-danger)'}`}>
+                        <span className={`text-[10px] px-1.5 py-0.5 rounded ${finalVerdict === 'AC' ? 'bg-(--ws-accent-soft) text-(--ws-ok)' : 'bg-(--ws-danger)/15 text-(--ws-danger)'}`}>
                           {finalVerdict}
                         </span>
                       )}
                     </button>
                   ))}
                   <div className="flex-1" />
-                  <div className={`flex items-center gap-2 ${bottomPanelOpen ? 'pb-1.5' : ''}`}>
+                  <div className={`flex items-center gap-1.5 shrink-0 ${bottomPanelOpen ? 'pb-1.5' : ''}`}>
                     <button
                       onClick={runSamples}
                       disabled={running || judging}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-(--ws-border) text-[12.5px] font-semibold text-(--ws-text) hover:border-(--ws-accent) hover:text-(--ws-accent) transition-colors disabled:opacity-50"
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 whitespace-nowrap rounded-lg border border-(--ws-border) text-[12.5px] font-semibold text-(--ws-text) hover:border-(--ws-accent) hover:text-(--ws-accent) transition-colors disabled:opacity-50"
                     >
                       {running ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />} {t('problemSolve.runBtn')}
                     </button>
                     <button
                       onClick={submit}
                       disabled={isSubmitLocked}
-                      className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#193a2b] text-white text-[12.5px] font-bold hover:bg-[#122c26] transition-all disabled:opacity-50 shadow-[0_0_20px_rgba(25,58,43,0.22)]"
+                      className="flex items-center gap-1.5 px-3 py-1.5 whitespace-nowrap rounded-lg bg-(--ws-accent) text-(--ws-on-accent) text-[12.5px] font-bold hover:bg-(--ws-accent-strong) transition-all disabled:opacity-50 shadow-[0_0_20px_rgba(25,58,43,0.22)]"
                     >
                       {judging ? <Loader2 size={13} className="animate-spin" /> : <Send size={13} />} {cooldownSeconds > 0 ? t('problemSolve.submitCooldown', { seconds: cooldownSeconds }) : t('problemSolve.submitBtn')}
                     </button>
@@ -1823,7 +3037,7 @@ export default function ProblemSolve() {
                     <div className="mb-4">
                       <div className="flex items-center justify-between text-[11.5px] text-(--ws-muted) mb-1.5">
                         <span>{t('problemSolve.judging', { percent: Math.round(judgeProgress) })}</span>
-                        <span>{Math.round((judgeProgress / 100) * 8)}/8 tests</span>
+                        <span>{completedTests}/{totalTests} tests</span>
                       </div>
                       <div className="h-1.5 bg-(--ws-panel2) rounded-full overflow-hidden">
                         <div className="h-full bg-(--ws-accent) transition-all duration-300" style={{ width: `${judgeProgress}%` }} />
@@ -1842,24 +3056,28 @@ export default function ProblemSolve() {
                                 value={s.input}
                                 onChange={(e) => setSamples(samples.map((x, j) => (j === i ? { ...x, input: e.target.value } : x)))}
                                 spellCheck={false}
-                                className="w-full h-24 px-3 py-2.5 bg-transparent font-mono text-[12.5px] leading-5 resize-none outline-none text-(--ws-text)"
+                                wrap="off"
+                                // test của đề SQL (JSON {headers, rows}) chỉ để xem, không cho sửa
+                                readOnly={sqlJsonToTables(s.input) !== null}
+                                rows={Math.min(12, Math.max(3, s.input.split('\n').length))}
+                                className="block w-full px-3 py-2.5 bg-transparent font-mono text-[12.5px] leading-5 resize-none outline-none whitespace-pre overflow-auto text-(--ws-text)"
                               />
-                              <button
+                              <button aria-label={t('common.copy')}
                                 id={`copy-in-${i}`}
                                 onClick={() => copyText(s.input, `copy-in-${i}`)}
                                 className="absolute top-2 right-2 p-1.5 rounded-md bg-(--ws-panel2) text-(--ws-muted) opacity-0 group-hover:opacity-100 transition-opacity"
                               >
-                                <Copy size={12} />
+                                <Copy size={12} aria-hidden="true" />
                               </button>
                             </div>
                             <div className="relative rounded-lg border border-(--ws-border) bg-(--ws-editor) overflow-hidden group">
-                              <pre className="px-3 py-2.5 font-mono text-[12.5px] leading-5 whitespace-pre-wrap text-(--ws-text)">{s.output}</pre>
-                              <button
+                              <pre className="px-3 py-2.5 font-mono text-[12.5px] leading-5 whitespace-pre overflow-x-auto max-h-60 overflow-y-auto text-(--ws-text)">{displayOutput(s)}</pre>
+                              <button aria-label={t('common.copy')}
                                 id={`copy-out-${i}`}
-                                onClick={() => copyText(s.output, `copy-out-${i}`)}
+                                onClick={() => copyText(displayOutput(s), `copy-out-${i}`)}
                                 className="absolute top-2 right-2 p-1.5 rounded-md bg-(--ws-panel2) text-(--ws-muted) opacity-0 group-hover:opacity-100 transition-opacity"
                               >
-                                <Copy size={12} />
+                                <Copy size={12} aria-hidden="true" />
                               </button>
                             </div>
                           </div>
@@ -1885,14 +3103,22 @@ export default function ProblemSolve() {
                   {bottomTab === 'console' && (
                     <div className="font-mono text-[12.5px] leading-6 space-y-0.5">
                       {consoleLines.length === 0 && <p className="text-(--ws-faint)">{t('problemSolve.consoleEmpty')}</p>}
-                      {consoleLines.map((l, i) => (
-                        <p key={i} className="animate-slide-up">
-                          <span className="text-(--ws-faint) mr-2">[{l.time}]</span>
-                          <span className={l.kind === 'ok' ? 'text-(--ws-ok)' : l.kind === 'err' ? 'text-(--ws-danger)' : l.kind === 'sys' ? 'text-(--ws-accent)' : 'text-(--ws-text)'}>
-                            {l.msg}
-                          </span>
-                        </p>
-                      ))}
+                      {consoleLines.map((l, i) =>
+                        l.kind === 'diag' ? (
+                          <ProblemsList
+                            key={i}
+                            line={l}
+                            onJump={(d) => editorRef.current?.revealDiagnostic(d)}
+                          />
+                        ) : (
+                          <p key={i} className="animate-slide-up whitespace-pre-wrap wrap-anywhere">
+                            <span className="text-(--ws-faint) mr-2">[{l.time}]</span>
+                            <span className={l.kind === 'ok' ? 'text-(--ws-ok)' : l.kind === 'err' ? 'text-(--ws-danger)' : l.kind === 'sys' ? 'text-(--ws-accent)' : 'text-(--ws-text)'}>
+                              {l.msg}
+                            </span>
+                          </p>
+                        ),
+                      )}
                       {(running || judging) && <span className="inline-block w-2 h-4 bg-(--ws-accent) animate-pulse-dot align-middle" />}
                     </div>
                   )}
@@ -1904,11 +3130,20 @@ export default function ProblemSolve() {
                       ) : (
                         <>
                           <div className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg mb-4 font-bold text-[13px] ${
-                            finalVerdict === 'AC' ? 'bg-(--ws-accent-soft) text-(--ws-ok)' : 'bg-red-500/10 text-(--ws-danger)'
+                            finalVerdict === 'AC' ? 'bg-(--ws-accent-soft) text-(--ws-ok)' : 'bg-(--ws-danger)/10 text-(--ws-danger)'
                           }`}>
                             {finalVerdict === 'AC' ? <CheckCircle2 size={16} /> : <XCircle size={16} />}
                             {finalVerdict === 'AC' ? t('problemSolve.acceptedLabel', { points: detail.points }) : finalVerdict === 'TLE' ? t('problemSolve.verdictTLE') : t('problemSolve.verdictWA')}
                           </div>
+                          {finalVerdict !== 'AC' && !contestId && lastSubmissionId && (
+                            <button
+                              onClick={() => requestExplainError(lastSubmissionId)}
+                              disabled={aiTutorLoading}
+                              className="ml-2 mb-4 inline-flex items-center gap-1.5 min-h-9 px-3 rounded-lg border border-(--ws-accent) text-(--ws-accent) text-[12.5px] font-semibold hover:bg-(--ws-accent-soft) disabled:opacity-50"
+                            >
+                              <Sparkles size={13} /> {t('problemSolve.aiAskAboutVerdict', 'Hỏi trợ giảng AI về lỗi này')}
+                            </button>
+                          )}
                           <div className="grid grid-cols-4 sm:grid-cols-8 gap-2">
                             {testVerdicts.map((tv) => (
                               <div
@@ -1954,19 +3189,21 @@ export default function ProblemSolve() {
                     <p className="text-[11px] text-(--ws-faint)">{t('problemSolve.assistantSubtitle')}</p>
                   </div>
                 </div>
-                <button
+                <button aria-label={t('common.close')}
                   onClick={() => setShowAssistant(false)}
                   className="rounded-lg p-1.5 text-(--ws-muted) hover:bg-(--ws-panel) hover:text-(--ws-text)"
                 >
-                  <X size={16} />
+                  <X size={16} aria-hidden="true" />
                 </button>
               </div>
 
               <div className="flex-1 overflow-y-auto ws-editor-scroll p-3 space-y-2 bg-(--ws-bg)">
                 {assistantMessages.map((msg) => (
                   <div key={msg.id} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                    <div className={`max-w-[88%] rounded-2xl px-3 py-2 text-[13px] leading-6 ${msg.role === 'user' ? 'bg-(--ws-accent) text-[#062a25]' : 'bg-(--ws-panel) text-(--ws-text) border border-(--ws-border)'}`}>
-                      {msg.content}
+                    <div className={`max-w-[88%] rounded-2xl px-3 py-2 text-[13px] leading-6 ${msg.role === 'user' ? 'bg-(--ws-accent) text-(--ws-on-accent) whitespace-pre-wrap' : 'bg-(--ws-panel) text-(--ws-text) border border-(--ws-border)'}`}>
+                      {msg.role === 'user' ? msg.content : (
+                        <ReactMarkdown remarkPlugins={[remarkGfm]} components={chatMarkdownComponents}>{msg.content}</ReactMarkdown>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -1988,8 +3225,8 @@ export default function ProblemSolve() {
                     placeholder={t('problemSolve.askPlaceholder')}
                     className="flex-1 bg-transparent text-[13px] text-(--ws-text) outline-none placeholder:text-(--ws-faint)"
                   />
-                  <button type="submit" disabled={assistantBusy || !assistantInput.trim()} className="rounded-lg bg-(--ws-accent) p-2 text-[#062a25] disabled:opacity-50">
-                    <Send size={14} />
+                  <button aria-label={t('common.send')} type="submit" disabled={assistantBusy || !assistantInput.trim()} className="rounded-lg bg-(--ws-accent) p-2 text-(--ws-on-accent) disabled:opacity-50">
+                    <Send size={14} aria-hidden="true" />
                   </button>
                 </div>
               </form>
@@ -1999,7 +3236,7 @@ export default function ProblemSolve() {
 
       <button
         onClick={() => setShowAssistantMobile(true)}
-        className="fixed bottom-4 right-4 z-85 flex lg:hidden items-center gap-2 rounded-full bg-[#193a2b] px-4 py-3 text-[13px] font-semibold text-white shadow-xl transition-transform hover:scale-105 hover:bg-[#122c26]"
+        className="fixed bottom-4 right-4 z-85 flex lg:hidden items-center gap-2 rounded-full bg-(--ws-accent) px-4 py-3 text-[13px] font-semibold text-(--ws-on-accent) shadow-xl transition-transform hover:scale-105 hover:bg-(--ws-accent-strong)"
       >
         <MessageCircle size={16} />
         {t('problemSolve.aiAssistantTitle')}
@@ -2013,15 +3250,17 @@ export default function ProblemSolve() {
                 <MessageCircle size={15} className="text-(--ws-accent)" />
                 <p className="text-[13px] font-semibold">Leet Coach</p>
               </div>
-              <button onClick={() => setShowAssistantMobile(false)} className="rounded-lg p-1.5 text-(--ws-muted) hover:bg-(--ws-panel2) hover:text-(--ws-text)">
-                <X size={16} />
+              <button aria-label={t('common.close')} onClick={() => setShowAssistantMobile(false)} className="rounded-lg p-1.5 text-(--ws-muted) hover:bg-(--ws-panel2) hover:text-(--ws-text)">
+                <X size={16} aria-hidden="true" />
               </button>
             </div>
             <div className="flex-1 overflow-y-auto ws-editor-scroll p-3 space-y-2 bg-(--ws-bg)">
               {assistantMessages.map((msg) => (
                 <div key={msg.id} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                  <div className={`max-w-[88%] rounded-2xl px-3 py-2 text-[13px] leading-6 ${msg.role === 'user' ? 'bg-(--ws-accent) text-[#062a25]' : 'bg-(--ws-panel) text-(--ws-text) border border-(--ws-border)'}`}>
-                    {msg.content}
+                  <div className={`max-w-[88%] rounded-2xl px-3 py-2 text-[13px] leading-6 ${msg.role === 'user' ? 'bg-(--ws-accent) text-(--ws-on-accent) whitespace-pre-wrap' : 'bg-(--ws-panel) text-(--ws-text) border border-(--ws-border)'}`}>
+                    {msg.role === 'user' ? msg.content : (
+                      <ReactMarkdown remarkPlugins={[remarkGfm]} components={chatMarkdownComponents}>{msg.content}</ReactMarkdown>
+                    )}
                   </div>
                 </div>
               ))}
@@ -2042,8 +3281,8 @@ export default function ProblemSolve() {
                   placeholder={t('problemSolve.askPlaceholder')}
                   className="flex-1 bg-transparent text-[13px] text-(--ws-text) outline-none placeholder:text-(--ws-faint)"
                 />
-                <button type="submit" disabled={assistantBusy || !assistantInput.trim()} className="rounded-lg bg-(--ws-accent) p-2 text-[#062a25] disabled:opacity-50">
-                  <Send size={14} />
+                <button aria-label={t('common.send')} type="submit" disabled={assistantBusy || !assistantInput.trim()} className="rounded-lg bg-(--ws-accent) p-2 text-(--ws-on-accent) disabled:opacity-50">
+                  <Send size={14} aria-hidden="true" />
                 </button>
               </div>
             </form>
@@ -2051,40 +3290,27 @@ export default function ProblemSolve() {
         </div>
       )}
 
-      {/* ============ SOLUTION MODAL ============ */}
-      {showSolution && hasDocument && createPortal((
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-[2px] z-90 flex items-center justify-center p-4" onClick={() => setShowSolution(false)}>
-          <div className="bg-(--ws-panel) border border-(--ws-border) rounded-2xl w-full max-w-2xl max-h-[80vh] overflow-hidden shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between px-6 py-4 border-b border-(--ws-border)">
-              <h3 className="font-bold text-[15px]">{t('problemSolve.referenceSolutionTitle', { title: problemTitle })}</h3>
-              <button onClick={() => setShowSolution(false)} className="text-(--ws-muted) hover:text-(--ws-text)"><X size={18} /></button>
-            </div>
-            <div className="p-6 overflow-y-auto max-h-[calc(80vh-64px)]">
-              <div className="flex items-center gap-2 mb-3 text-[12px] text-(--ws-muted)">
-                <Clock size={13} /> {detail.timeLimit}
-                <Zap size={13} className="ml-3" /> {detail.memoryLimit}
-              </div>
-              <pre className="ws-dark bg-[#0b1210] border border-(--ws-border) rounded-xl p-4 overflow-x-auto font-mono text-[12.5px] leading-6 text-[#e4ece8]" dangerouslySetInnerHTML={{ __html: highlightCode(detail.solutions[lang] || currentLangConfig.template) }} />
-            </div>
-          </div>
-        </div>
-      ), document.body)}
-
       {/* ============ GUIDE MODAL ============ */}
       {showGuide && hasDocument && createPortal((
         <div className="fixed inset-0 bg-black/75 backdrop-blur-[2px] z-90 flex items-center justify-center p-4" onClick={() => setShowGuide(false)}>
           <div className="bg-(--ws-panel) border border-(--ws-border) rounded-2xl w-full max-w-lg shadow-2xl" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between px-6 py-4 border-b border-(--ws-border)">
-              <h3 className="font-bold text-[15px]">{t('problemSolve.usageGuide')}</h3>
-              <button onClick={() => setShowGuide(false)} className="text-(--ws-muted) hover:text-(--ws-text)"><X size={18} /></button>
+              <h3 className="flex items-center gap-2.5 text-[18px] font-extrabold tracking-tight text-(--ws-text)">
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-(--ws-accent-soft) text-(--ws-accent)">
+                  <HelpCircle size={17} />
+                </span>
+                {t('problemSolve.usageGuide')}
+              </h3>
+              <button aria-label={t('common.close')} onClick={() => setShowGuide(false)} className="text-(--ws-muted) hover:text-(--ws-text)"><X size={18} aria-hidden="true" /></button>
             </div>
             <div className="p-6 space-y-3 text-[13.5px] leading-6 text-(--ws-muted)">
               {[
-                ['⌘K', t('problemSolve.guideSearch')],
+                // trong kỳ thi bỏ dòng ⌘K (tìm kiếm) và "Tải lên / Dán vào"
+                ...(contestId ? [] : [['⌘K', t('problemSolve.guideSearch')]]),
                 [t('problemSolve.runBtn'), t('problemSolve.guideRun')],
                 [t('problemSolve.submitBtn'), t('problemSolve.guideSubmit')],
                 [t('problemSolve.resetCode'), t('problemSolve.guideReset')],
-                [t('problemSolve.guideUploadPasteLabel'), t('problemSolve.guideUploadPaste')],
+                ...(contestId ? [] : [[t('problemSolve.guideUploadPasteLabel'), t('problemSolve.guideUploadPaste')]]),
                 [t('problemSolve.guideModeLabel'), t('problemSolve.guideMode')],
               ].map(([k, v], i) => (
                 <div key={i} className="flex gap-3">
@@ -2097,27 +3323,115 @@ export default function ProblemSolve() {
         </div>
       ), document.body)}
 
+      {/* ============ LOCKDOWN OVERLAY (bật bởi giảng viên) ============ */}
+      {lockdownActive && !isFullscreen && hasDocument && createPortal((
+        <div className="fixed inset-0 z-9998 bg-(--ws-accent-strong) flex flex-col items-center justify-center p-8 text-center text-(--ws-on-accent) select-none">
+          <div className="w-20 h-20 rounded-full bg-(--ws-ok)/60 border-2 border-(--ws-ok) flex items-center justify-center text-4xl mb-6 shadow-2xl">
+            <Lock size={34} className="inline-block align-[-2px]" aria-hidden="true" />
+          </div>
+          <h1 className="text-2xl font-extrabold mb-3">{t('problemSolve.lockdownTitle')}</h1>
+          <p className="text-sm text-white/80 max-w-lg mb-4 leading-relaxed">{t('problemSolve.lockdownDesc')}</p>
+          {lockdownLeft && (
+            <p className="text-xs text-white bg-(--ws-warn)/30 border border-(--ws-warn)/60 rounded-lg px-4 py-2 max-w-lg mb-4">
+              {t('problemSolve.lockdownLeftNote')}
+            </p>
+          )}
+          <button
+            onClick={enterLockdown}
+            className="px-6 py-3 bg-(--ws-panel) text-(--ws-ok) font-bold rounded-xl shadow-lg hover:bg-(--ws-ok-soft) transition-colors mb-8"
+          >
+            {lockdownLeft ? t('problemSolve.lockdownReenter') : t('problemSolve.lockdownEnter')}
+          </button>
+        </div>
+      ), document.body)}
+
+      {/* ============ TIME'S UP MODAL ============ */}
+      {showTimeUp && hasDocument && createPortal((
+        <div className="fixed inset-0 z-9999 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 select-none">
+          <div className="bg-(--ws-panel) border border-(--ws-border) text-(--ws-text) rounded-2xl w-full max-w-md p-8 text-center shadow-2xl">
+            <div className="w-16 h-16 mx-auto rounded-full bg-(--ws-warn-soft) border-2 border-(--ws-warn)/35 flex items-center justify-center text-3xl mb-4">
+              ⏰
+            </div>
+            <h2 className="text-xl font-extrabold mb-2">{t('problemSolve.timeUpTitle')}</h2>
+            <p className="text-sm text-(--ws-muted) leading-relaxed mb-6">{t('problemSolve.timeUpDesc')}</p>
+            <button
+              onClick={() => navigate('/student/contest')}
+              className="w-full px-6 py-3 bg-(--ws-accent) text-(--ws-on-accent) font-bold rounded-xl shadow-md hover:bg-(--ws-accent-strong) transition-colors"
+            >
+              {t('problemSolve.timeUpExit')}
+            </button>
+          </div>
+        </div>
+      ), document.body)}
+
       {/* ============ DISQUALIFIED FULLSCREEN OVERLAY ============ */}
       {isDisqualified && hasDocument && createPortal((
-        <div className="fixed inset-0 z-9999 bg-red-950/95 backdrop-blur-md flex flex-col items-center justify-center p-8 text-center text-white select-none">
-          <div className="w-20 h-20 rounded-full bg-red-900 border-2 border-red-500 flex items-center justify-center text-4xl mb-6 shadow-2xl animate-pulse">
-            🚫
+        <div className="fixed inset-0 z-9999 bg-(--ws-danger)/95 backdrop-blur-md flex flex-col items-center justify-center p-8 text-center text-(--ws-on-accent) select-none">
+          <div className="w-20 h-20 rounded-full bg-(--ws-danger) border-2 border-(--ws-danger) flex items-center justify-center text-4xl mb-6 shadow-2xl animate-pulse">
+            <Ban size={36} className="inline-block align-[-2px]" aria-hidden="true" />
           </div>
-          <h1 className="text-3xl font-extrabold mb-3 text-red-100">
+          <h1 className="text-3xl font-extrabold mb-3 text-(--ws-on-accent)">
             BÀI THI CỦA BẠN ĐÃ BỊ HỦY BỎ
           </h1>
-          <p className="text-sm text-red-300 max-w-lg mb-6 leading-relaxed">
-            Hệ thống giám sát ghi nhận bạn đã vi phạm quy chế thi cử quá 3 lần (chuyển tab, rời cửa sổ hoặc thoát chế độ toàn màn hình F11). Quyền nộp bài đã bị vô hiệu hóa.
+          <p className="text-sm text-(--ws-on-accent) max-w-lg mb-6 leading-relaxed">
+            Hệ thống giám sát ghi nhận bạn đã vi phạm quy chế thi cử quá {maxWarnings} lần (rời khỏi màn hình làm bài thi). Quyền nộp bài đã bị vô hiệu hóa.
           </p>
-          <div className="bg-red-900/60 border border-red-700/80 rounded-xl px-6 py-3 text-xs font-mono text-red-200 mb-8">
-            Số lần vi phạm: {cheatWarnings}/3 • Trạng thái: DISQUALIFIED
+          <div className="bg-(--ws-danger)/60 border border-(--ws-danger)/80 rounded-xl px-6 py-3 text-xs font-mono text-(--ws-on-accent) mb-8">
+            Số lần vi phạm: {cheatWarnings}/{maxWarnings} • Trạng thái: DISQUALIFIED
           </div>
           <button
             onClick={() => navigate('/student/contest')}
-            className="px-6 py-3 bg-white text-red-900 font-bold rounded-xl shadow-lg hover:bg-red-100 transition-colors"
+            className="px-6 py-3 bg-(--ws-panel) text-(--ws-danger) font-bold rounded-xl shadow-lg hover:bg-(--ws-danger-soft) transition-colors"
           >
             Quay về trang Kỳ thi
           </button>
+        </div>
+      ), document.body)}
+
+
+      {/* ============ UPLOAD PREVIEW MODAL ============ */}
+      {uploadPreview && hasDocument && createPortal((
+        <div className="fixed inset-0 bg-black/75 backdrop-blur-[2px] z-90 flex items-center justify-center p-4" onClick={() => setUploadPreview(null)}>
+          <div className="bg-(--ws-panel) border border-(--ws-border) rounded-2xl w-full max-w-2xl max-h-[80vh] overflow-hidden shadow-2xl flex flex-col" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between px-6 py-4 border-b border-(--ws-border)">
+              <div>
+                <h3 className="font-bold text-[15px] text-(--ws-text)">{t('problemSolve.uploadPreviewTitle')}</h3>
+                <p className="text-xs text-(--ws-muted) mt-0.5">{uploadPreview.fileName}</p>
+              </div>
+              <button aria-label={t('common.close')} onClick={() => setUploadPreview(null)} className="text-(--ws-muted) hover:text-(--ws-text)"><X size={18} aria-hidden="true" /></button>
+            </div>
+            <div className="p-6 flex-1 min-h-0 flex flex-col">
+              <div className="flex-1 min-h-0 overflow-auto ws-editor-scroll rounded-xl border border-(--ws-border) bg-(--ws-editor)">
+                <div className="flex font-mono text-[13px] leading-6">
+                  <div className="shrink-0 w-12 py-3 pr-3 text-right select-none text-(--ws-gutter)" aria-hidden>
+                    {uploadPreview.content.split('\n').map((_, i) => (
+                      <div key={i}>{i + 1}</div>
+                    ))}
+                  </div>
+                  <pre
+                    className="flex-1 m-0 py-3 pr-4 whitespace-pre text-(--ws-text)"
+                    dangerouslySetInnerHTML={{ __html: highlight(uploadPreview.content, lang) }}
+                  />
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-(--ws-border)">
+              <button
+                type="button"
+                onClick={() => setUploadPreview(null)}
+                className="px-5 py-2.5 bg-(--ws-panel2) border border-(--ws-border) text-(--ws-muted) text-xs font-semibold rounded-xl hover:bg-(--ws-hover) transition-colors"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={confirmUploadPreview}
+                className="flex items-center gap-1.5 px-5 py-2.5 bg-(--ws-panel2) border border-(--ws-border) text-(--ws-accent) text-xs font-semibold rounded-xl hover:bg-(--ws-hover) transition-colors"
+              >
+                <ClipboardPaste size={13} /> {t('problemSolve.uploadPreviewConfirm')}
+              </button>
+            </div>
+          </div>
         </div>
       ), document.body)}
     </div>

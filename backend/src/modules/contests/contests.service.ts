@@ -5,15 +5,55 @@ import {
   BadRequestException,
   Logger,
 } from '@nestjs/common';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from '../../prisma/prisma.service';
 import { EventsGateway } from '../../events/events.gateway';
 import { CreateContestDto } from './dto/create-contest.dto';
 import { UpdateContestDto } from './dto/update-contest.dto';
 import { AddProblemDto } from './dto/add-problem.dto';
+import type { ViolationReason } from './dto/report-violation.dto';
+import { randomInt } from 'crypto';
+
+const DEFAULT_MAX_CHEAT_WARNINGS = 3;
+const LOCKDOWN_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+/** Tạo mã giám thị ngẫu nhiên (6 ký tự, bỏ các ký tự dễ nhầm như 0/O, 1/I) */
+function generateLockdownCode(length = 6): string {
+  let code = '';
+  for (let i = 0; i < length; i++) {
+    code += LOCKDOWN_CODE_CHARS[randomInt(LOCKDOWN_CODE_CHARS.length)];
+  }
+  return code;
+}
+
+function getErrorCode(error: unknown): string | undefined {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof error.code === 'string'
+  ) {
+    return error.code;
+  }
+}
+
+/** Ẩn mã lockdown khỏi dữ liệu trả cho sinh viên */
+function withoutLockdownCode<T extends { lockdown_code?: string | null }>(
+  contest: T,
+): Omit<T, 'lockdown_code'> {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  const { lockdown_code, ...rest } = contest;
+  return rest;
+}
 
 @Injectable()
 export class ContestsService {
   private readonly logger = new Logger(ContestsService.name);
+  /** Chống dò mã lockdown: key = contest:student → số lần sai và thời điểm hết khóa */
+  private readonly lockdownAttempts = new Map<
+    string,
+    { count: number; lockedUntil: number }
+  >();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -29,6 +69,13 @@ export class ContestsService {
         end_time: new Date(createContestDto.end_time),
         is_private: createContestDto.is_private,
         class_id: createContestDto.class_id,
+        max_cheat_warnings:
+          createContestDto.max_cheat_warnings ?? DEFAULT_MAX_CHEAT_WARNINGS,
+        lockdown_enabled: createContestDto.lockdown_enabled ?? false,
+        lockdown_code: createContestDto.lockdown_enabled
+          ? (createContestDto.lockdown_code?.toUpperCase() ??
+            generateLockdownCode())
+          : null,
       },
     });
   }
@@ -41,6 +88,7 @@ export class ContestsService {
       return this.prisma.contest.findMany({
         orderBy: { created_at: 'desc' },
         include: {
+          class: { select: { name: true, subject: true } },
           _count: {
             select: { problems: true, contest_sessions: true },
           },
@@ -55,7 +103,7 @@ export class ContestsService {
     });
     const classIds = enrolledClasses.map((c) => c.class_id);
 
-    return this.prisma.contest.findMany({
+    const contests = await this.prisma.contest.findMany({
       where: {
         OR: [
           { is_private: false },
@@ -64,14 +112,29 @@ export class ContestsService {
       },
       orderBy: { created_at: 'desc' },
       include: {
+        class: { select: { name: true, subject: true } },
         _count: {
           select: { problems: true, contest_sessions: true },
         },
       },
     });
+
+    // Đánh dấu kỳ thi mà sinh viên này đã đăng ký (có ContestSession) để giữ trạng thái sau khi tải lại trang
+    const mySessions = await this.prisma.contestSession.findMany({
+      where: {
+        student_id: userId,
+        contest_id: { in: contests.map((c) => c.id) },
+      },
+      select: { contest_id: true },
+    });
+    const registeredIds = new Set(mySessions.map((s) => s.contest_id));
+    return contests.map((c) => ({
+      ...withoutLockdownCode(c),
+      is_registered: registeredIds.has(c.id),
+    }));
   }
 
-  async findOne(id: string) {
+  async findOne(id: string, role?: string) {
     const contest = await this.prisma.contest.findUnique({
       where: { id },
       include: {
@@ -93,7 +156,8 @@ export class ContestsService {
       throw new NotFoundException('Không tìm thấy kỳ thi');
     }
 
-    return contest;
+    // Mã lockdown chỉ giảng viên được xem
+    return role === 'INSTRUCTOR' ? contest : withoutLockdownCode(contest);
   }
 
   async update(id: string, updateContestDto: UpdateContestDto) {
@@ -105,6 +169,18 @@ export class ContestsService {
       updateData.start_time = new Date(updateContestDto.start_time);
     if (updateContestDto.end_time)
       updateData.end_time = new Date(updateContestDto.end_time);
+
+    // Lockdown: tắt → xóa mã; bật → dùng mã được gửi lên, mã cũ, hoặc tự tạo mã mới
+    if (updateContestDto.lockdown_enabled === false) {
+      updateData.lockdown_code = null;
+    } else if (updateContestDto.lockdown_enabled === true) {
+      updateData.lockdown_code =
+        updateContestDto.lockdown_code?.toUpperCase() ??
+        contest.lockdown_code ??
+        generateLockdownCode();
+    } else {
+      delete updateData.lockdown_code;
+    }
 
     return this.prisma.contest.update({
       where: { id },
@@ -159,47 +235,240 @@ export class ContestsService {
   }
 
   async removeProblem(contestId: string, problemId: string) {
-    const contest = await this.prisma.contest.findUnique({ where: { id: contestId } });
+    const contest = await this.prisma.contest.findUnique({
+      where: { id: contestId },
+    });
     if (!contest) throw new NotFoundException('Không tìm thấy kỳ thi');
 
     const entry = await this.prisma.contestProblem.findUnique({
-      where: { contest_id_problem_id: { contest_id: contestId, problem_id: problemId } },
+      where: {
+        contest_id_problem_id: { contest_id: contestId, problem_id: problemId },
+      },
     });
-    if (!entry) throw new NotFoundException('Bài tập này không tồn tại trong kỳ thi');
+    if (!entry)
+      throw new NotFoundException('Bài tập này không tồn tại trong kỳ thi');
 
     return this.prisma.contestProblem.delete({
-      where: { contest_id_problem_id: { contest_id: contestId, problem_id: problemId } },
+      where: {
+        contest_id_problem_id: { contest_id: contestId, problem_id: problemId },
+      },
     });
   }
 
   async joinContest(contestId: string, studentId: string) {
-    const contest = await this.prisma.contest.findUnique({ where: { id: contestId } });
+    const contest = await this.prisma.contest.findUnique({
+      where: { id: contestId },
+    });
     if (!contest) throw new NotFoundException('Không tìm thấy kỳ thi');
 
     // Upsert: nếu đã có session thì không tạo mới (idempotent)
-    const session = await this.prisma.contestSession.upsert({
-      where: { contest_id_student_id: { contest_id: contestId, student_id: studentId } },
-      update: {}, // Không thay đổi gì nếu đã tồn tại
-      create: {
-        contest_id: contestId,
-        student_id: studentId,
-        cheat_warnings: 0,
-        is_disqualified: false,
-      },
-    });
+    let session: Awaited<ReturnType<typeof this.prisma.contestSession.upsert>>;
+    try {
+      session = await this.prisma.contestSession.upsert({
+        where: {
+          contest_id_student_id: {
+            contest_id: contestId,
+            student_id: studentId,
+          },
+        },
+        update: {}, // Không thay đổi gì nếu đã tồn tại
+        create: {
+          contest_id: contestId,
+          student_id: studentId,
+          cheat_warnings: 0,
+          is_disqualified: false,
+        },
+      });
+    } catch (err) {
+      if (getErrorCode(err) !== 'P2002') throw err;
+
+      const existing = await this.prisma.contestSession.findUnique({
+        where: {
+          contest_id_student_id: {
+            contest_id: contestId,
+            student_id: studentId,
+          },
+        },
+      });
+      if (!existing) throw err;
+      session = existing;
+    }
     return {
       success: true,
       session_id: session.id,
       cheat_warnings: session.cheat_warnings,
       is_disqualified: session.is_disqualified,
+      max_warnings: contest.max_cheat_warnings,
+      lockdown_enabled: contest.lockdown_enabled,
+      end_time: contest.end_time,
     };
   }
 
-  async reportCheatWarning(contestId: string, studentId: string) {
+  /** Sinh viên nhập mã giám thị để thoát lockdown sớm */
+  verifyLockdownCode(contestId: string, studentId: string, code: string) {
+    return this.checkLockdownCode(contestId, studentId, code);
+  }
+
+  private async checkLockdownCode(
+    contestId: string,
+    studentId: string,
+    code: string,
+  ) {
+    const contest = await this.prisma.contest.findUnique({
+      where: { id: contestId },
+      select: { lockdown_enabled: true, lockdown_code: true },
+    });
+    if (!contest) throw new NotFoundException('Không tìm thấy kỳ thi');
+    if (!contest.lockdown_enabled || !contest.lockdown_code) {
+      throw new BadRequestException('Kỳ thi này không bật chế độ lockdown');
+    }
+
+    const key = `${contestId}:${studentId}`;
+    const now = Date.now();
+    const attempt = this.lockdownAttempts.get(key);
+    if (attempt && attempt.lockedUntil > now) {
+      throw new BadRequestException(
+        'Nhập sai quá nhiều lần. Vui lòng thử lại sau ít phút.',
+      );
+    }
+
+    const valid =
+      (code ?? '').trim().toUpperCase() === contest.lockdown_code.toUpperCase();
+    if (valid) {
+      this.lockdownAttempts.delete(key);
+      return { valid: true };
+    }
+
+    const count = (attempt?.count ?? 0) + 1;
+    this.lockdownAttempts.set(
+      key,
+      count >= 5
+        ? { count: 0, lockedUntil: now + 2 * 60 * 1000 }
+        : { count, lockedUntil: 0 },
+    );
+    return { valid: false };
+  }
+
+  /**
+   * Màn hình giám sát của giảng viên: mọi sinh viên đã vào kỳ thi, kèm số lần cảnh báo
+   * và lần vi phạm gần nhất (lý do, giờ). Sắp xếp người vi phạm nhiều lên đầu.
+   */
+  async getSessions(contestId: string) {
+    const contest = await this.prisma.contest.findUnique({
+      where: { id: contestId },
+      select: { id: true, max_cheat_warnings: true },
+    });
+    if (!contest) throw new NotFoundException('Không tìm thấy kỳ thi');
+
+    const [sessions, lastViolations] = await Promise.all([
+      this.prisma.contestSession.findMany({
+        where: { contest_id: contestId },
+        include: {
+          student: { select: { id: true, email: true, username: true, full_name: true } },
+        },
+        orderBy: [{ cheat_warnings: 'desc' }, { updated_at: 'desc' }],
+      }),
+      this.prisma.contestViolation.findMany({
+        where: { contest_id: contestId },
+        orderBy: { created_at: 'desc' },
+        distinct: ['student_id'],
+        select: { student_id: true, reason: true, created_at: true },
+      }),
+    ]);
+    const lastByStudent = new Map(lastViolations.map((v) => [v.student_id, v]));
+
+    return {
+      max_warnings: contest.max_cheat_warnings,
+      sessions: sessions.map((s) => {
+        const last = lastByStudent.get(s.student_id);
+        return {
+          student_id: s.student_id,
+          username: s.student.username ?? s.student.email.split('@')[0],
+          full_name: s.student.full_name ?? null,
+          email: s.student.email,
+          cheat_warnings: s.cheat_warnings,
+          is_disqualified: s.is_disqualified,
+          updated_at: s.updated_at,
+          last_violation: last ? { reason: last.reason, at: last.created_at } : null,
+        };
+      }),
+    };
+  }
+
+  /** Nhật ký vi phạm của kỳ thi (mới nhất trước), có thể lọc theo một sinh viên. */
+  async getViolations(contestId: string, studentId?: string, limit = 200) {
+    const contest = await this.prisma.contest.findUnique({
+      where: { id: contestId },
+      select: { id: true },
+    });
+    if (!contest) throw new NotFoundException('Không tìm thấy kỳ thi');
+    const rows = await this.prisma.contestViolation.findMany({
+      where: { contest_id: contestId, ...(studentId ? { student_id: studentId } : {}) },
+      orderBy: { created_at: 'desc' },
+      take: Math.min(Math.max(limit, 1), 500),
+      include: { student: { select: { email: true, username: true } } },
+    });
+    return rows.map((v) => ({
+      id: v.id,
+      student_id: v.student_id,
+      username: v.student.username ?? v.student.email.split('@')[0],
+      reason: v.reason,
+      problem_id: v.problem_id,
+      warnings_after: v.warnings_after,
+      at: v.created_at,
+    }));
+  }
+
+  /** Cấp lại quyền thi tiếp: đưa số lần rời màn hình về 0 và bỏ trạng thái bị loại */
+  async resetCheatWarnings(contestId: string, studentId: string) {
+    const session = await this.prisma.contestSession.findUnique({
+      where: {
+        contest_id_student_id: { contest_id: contestId, student_id: studentId },
+      },
+      include: { student: { select: { email: true, username: true } } },
+    });
+    if (!session) {
+      throw new NotFoundException('Sinh viên chưa tham gia kỳ thi này');
+    }
+
+    await this.prisma.contestSession.update({
+      where: { id: session.id },
+      data: { cheat_warnings: 0, is_disqualified: false },
+    });
+
+    // Báo cho màn hình giám sát (các instructor đang mở) gỡ sinh viên khỏi danh sách
+    this.eventsGateway.emitAdminDashboardUpdate(contestId, {
+      student_id: studentId,
+      username: session.student.username ?? session.student.email.split('@')[0],
+      email: session.student.email,
+      cheat_warnings: 0,
+      is_disqualified: false,
+      at: new Date().toISOString(),
+    });
+
+    return { success: true, cheat_warnings: 0, is_disqualified: false };
+  }
+
+  async reportCheatWarning(
+    contestId: string,
+    studentId: string,
+    detail: { reason?: ViolationReason; problem_id?: string } = {},
+  ) {
+    const reason: ViolationReason = detail.reason ?? 'OTHER';
     const contest = await this.prisma.contest.findUnique({
       where: { id: contestId },
     });
     if (!contest) throw new NotFoundException('Không tìm thấy kỳ thi');
+
+    // Chế độ Lockdown không giám sát rời màn hình → bỏ qua cảnh báo
+    if (contest.lockdown_enabled) {
+      return {
+        success: true,
+        cheat_warnings: 0,
+        is_disqualified: false,
+        max_warnings: contest.max_cheat_warnings,
+      };
+    }
 
     const session = await this.prisma.contestSession.upsert({
       where: {
@@ -212,11 +481,14 @@ export class ContestsService {
         cheat_warnings: 1,
         is_disqualified: false,
       },
-      include: { student: { select: { email: true } } },
+      include: { student: { select: { email: true, username: true } } },
     });
 
     let isDisqualified = session.is_disqualified;
-    if (session.cheat_warnings >= 3 && !isDisqualified) {
+    if (
+      session.cheat_warnings >= contest.max_cheat_warnings &&
+      !isDisqualified
+    ) {
       isDisqualified = true;
       await this.prisma.contestSession.update({
         where: { id: session.id },
@@ -224,20 +496,93 @@ export class ContestsService {
       });
     }
 
+    // Lưu từng lần vi phạm để xem lại sau kỳ thi; lỗi ghi nhật ký không chặn việc cảnh báo.
+    const violation = await this.prisma.contestViolation
+      .create({
+        data: {
+          contest_id: contestId,
+          student_id: studentId,
+          reason,
+          problem_id: detail.problem_id ?? null,
+          warnings_after: session.cheat_warnings,
+        },
+      })
+      .catch(() => null);
+
     this.eventsGateway.emitAdminDashboardUpdate(contestId, {
       student_id: studentId,
+      username: session.student.username ?? session.student.email.split('@')[0],
+      email: session.student.email,
       cheat_warnings: session.cheat_warnings,
       is_disqualified: isDisqualified,
+      reason,
+      problem_id: detail.problem_id ?? null,
+      violation_id: violation?.id ?? null,
+      at: (violation?.created_at ?? new Date()).toISOString(),
     });
 
     return {
       success: true,
       cheat_warnings: session.cheat_warnings,
       is_disqualified: isDisqualified,
+      max_warnings: contest.max_cheat_warnings,
     };
   }
 
+  /**
+   * Tự động cập nhật ELO cho các kỳ thi vừa kết thúc (chạy mỗi phút).
+   * Mỗi kỳ thi chỉ được cập nhật đúng một lần nhờ cờ is_elo_calculated.
+   */
+  @Cron(CronExpression.EVERY_MINUTE)
+  async autoCalculateElo() {
+    const contests = await this.prisma.contest.findMany({
+      where: { end_time: { lte: new Date() }, is_elo_calculated: false },
+      select: { id: true },
+    });
+    for (const c of contests) {
+      try {
+        await this.calculateElo(c.id);
+      } catch (err) {
+        this.logger.error(
+          `[ELO] Không thể tự động cập nhật ELO cho contest ${c.id}: ${(err as Error).message}`,
+        );
+      }
+    }
+  }
+
   async calculateElo(contestId: string) {
+    const contest = await this.prisma.contest.findUnique({
+      where: { id: contestId },
+    });
+    if (!contest) throw new NotFoundException('Không tìm thấy kỳ thi');
+    if (contest.end_time > new Date()) {
+      throw new BadRequestException(
+        'Kỳ thi chưa kết thúc, không thể tính ELO.',
+      );
+    }
+
+    // "Chiếm" kỳ thi: chỉ một tiến trình được phép tính ELO, tránh cộng/trừ hai lần
+    const claimed = await this.prisma.contest.updateMany({
+      where: { id: contestId, is_elo_calculated: false },
+      data: { is_elo_calculated: true },
+    });
+    if (claimed.count === 0) {
+      return { message: 'ELO của kỳ thi này đã được cập nhật trước đó.' };
+    }
+
+    try {
+      return await this.runEloCalculation(contestId);
+    } catch (err) {
+      // Lỗi thì mở lại để lần chạy sau thử lại
+      await this.prisma.contest.update({
+        where: { id: contestId },
+        data: { is_elo_calculated: false },
+      });
+      throw err;
+    }
+  }
+
+  private async runEloCalculation(contestId: string) {
     const contest = await this.prisma.contest.findUnique({
       where: { id: contestId },
     });

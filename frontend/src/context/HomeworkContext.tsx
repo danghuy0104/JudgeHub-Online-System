@@ -1,6 +1,6 @@
 import { createContext, useContext, useMemo, ReactNode } from 'react';
 import { useHomeworkMutations, useHomeworksQuery, HomeworkTaskDto } from '../api/homeworks';
-import { datetimeLocalToISO } from '../utils/dateTime';
+import { datetimeLocalToISO, timeLeftWithinDay } from '../utils/dateTime';
 import i18n from '../i18n';
 
 export interface Homework {
@@ -8,6 +8,7 @@ export interface Homework {
   title: string;
   description: string;
   deadline: string;
+  createdAt?: string;
   status: 'active' | 'closed' | 'upcoming';
   problemCount: number;
   completedCount: number;
@@ -53,8 +54,10 @@ function normalizeHomework(item: {
   title: string;
   description?: string | null;
   deadline: string;
+  created_at?: string | null;
   class_id: string;
   tasks?: HomeworkProblem[] | null;
+  submitted_students?: number;
   class?: { id?: string; name: string; students?: Array<{ student_id: string }> };
 }): Homework {
   const tasks = Array.isArray(item.tasks) ? item.tasks : [];
@@ -63,13 +66,14 @@ function normalizeHomework(item: {
     title: item.title,
     description: item.description ?? '',
     deadline: item.deadline,
+    createdAt: item.created_at ?? undefined,
     status: computeStatus(item.deadline),
     problemCount: tasks.length,
     completedCount: 0,
     classId: String(item.class_id || item.class?.id || ''),
     className: item.class?.name ?? '',
     totalStudents: item.class?.students?.length ?? 0,
-    submittedStudents: 0,
+    submittedStudents: item.submitted_students ?? 0,
     tasks,
   };
 }
@@ -119,20 +123,22 @@ export function useHomework() {
   return context;
 }
 
-export function deadlineProgress(deadline: string, createdWindowDays = 14) {
+export function deadlineProgress(deadline: string, createdAt?: string | null, createdWindowDays = 14) {
   const timestamp = new Date(deadline.replace(' ', 'T')).getTime();
-  if (Number.isNaN(timestamp)) return { pct: 0, daysLeft: 0, overdue: false, label: '—' };
+  if (Number.isNaN(timestamp)) return { pct: 0, daysLeft: 0, hoursLeft: Infinity, overdue: false, label: '—' };
   const now = Date.now();
-  const start = timestamp - createdWindowDays * 86400000;
+  const createdTs = createdAt ? new Date(createdAt.replace(' ', 'T')).getTime() : NaN;
+  // Mốc bắt đầu = thời điểm giao bài; nếu không có thì mới dùng cửa sổ mặc định
+  const start = !Number.isNaN(createdTs) && createdTs < timestamp ? createdTs : timestamp - createdWindowDays * 86400000;
   const pct = Math.max(0, Math.min(100, ((now - start) / (timestamp - start)) * 100));
   const daysLeft = Math.ceil((timestamp - now) / 86400000);
+  const hoursLeft = (timestamp - now) / 3600000;
   const overdue = timestamp < now;
+  const within = timeLeftWithinDay(timestamp - now);
   const label = overdue
     ? i18n.t('common.deadlineProgress.overdue')
-    : daysLeft <= 0
-    ? i18n.t('common.deadlineProgress.dueToday')
-    : daysLeft === 1
-    ? i18n.t('common.deadlineProgress.oneDayLeft')
+    : timestamp - now <= 86400000
+    ? i18n.t(within.key, { count: within.count })
     : i18n.t('common.deadlineProgress.daysLeft', { count: daysLeft });
-  return { pct, daysLeft, overdue, label };
+  return { pct, daysLeft, hoursLeft, overdue, label };
 }

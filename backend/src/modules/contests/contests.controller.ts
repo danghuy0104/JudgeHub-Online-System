@@ -8,11 +8,13 @@ import {
   Delete,
   UseGuards,
   Request,
+  Query,
 } from '@nestjs/common';
 import { ContestsService } from './contests.service';
 import { CreateContestDto } from './dto/create-contest.dto';
 import { UpdateContestDto } from './dto/update-contest.dto';
 import { AddProblemDto } from './dto/add-problem.dto';
+import { ReportViolationDto } from './dto/report-violation.dto';
 import { AuthGuard } from '@nestjs/passport';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
@@ -56,8 +58,11 @@ export class ContestsController {
   @ApiOperation({ summary: 'Lấy thông tin chi tiết một kỳ thi' })
   @ApiResponse({ status: 200, description: 'Thông tin chi tiết của kỳ thi.' })
   @ApiResponse({ status: 404, description: 'Không tìm thấy kỳ thi.' })
-  findOne(@Param('id') id: string) {
-    return this.contestsService.findOne(id);
+  findOne(
+    @Param('id') id: string,
+    @Request() req: { user: { role?: string } },
+  ) {
+    return this.contestsService.findOne(id, req.user.role);
   }
 
   @Patch(':id')
@@ -105,7 +110,10 @@ export class ContestsController {
   @ApiOperation({ summary: 'Xóa bài tập khỏi kỳ thi' })
   @ApiResponse({ status: 200, description: 'Bài tập đã được xóa khỏi kỳ thi.' })
   @ApiResponse({ status: 403, description: 'Forbidden.' })
-  @ApiResponse({ status: 404, description: 'Không tìm thấy kỳ thi hoặc bài tập.' })
+  @ApiResponse({
+    status: 404,
+    description: 'Không tìm thấy kỳ thi hoặc bài tập.',
+  })
   removeProblem(
     @Param('id') contestId: string,
     @Param('problemId') problemId: string,
@@ -116,7 +124,9 @@ export class ContestsController {
   @Post(':id/join')
   @Roles(Role.STUDENT)
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'Sinh viên đăng ký tham gia kỳ thi (tạo ContestSession)' })
+  @ApiOperation({
+    summary: 'Sinh viên đăng ký tham gia kỳ thi (tạo ContestSession)',
+  })
   @ApiResponse({ status: 201, description: 'Đăng ký kỳ thi thành công.' })
   @ApiResponse({ status: 403, description: 'Forbidden.' })
   @ApiResponse({ status: 404, description: 'Không tìm thấy kỳ thi.' })
@@ -125,6 +135,68 @@ export class ContestsController {
     @Request() req: { user: { userId: string } },
   ) {
     return this.contestsService.joinContest(contestId, req.user.userId);
+  }
+
+  @Get(':id/sessions')
+  @Roles(Role.INSTRUCTOR)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Giám sát kỳ thi: danh sách sinh viên và số lần rời màn hình',
+  })
+  @ApiResponse({ status: 200, description: 'Danh sách phiên thi.' })
+  @ApiResponse({ status: 403, description: 'Forbidden.' })
+  @ApiResponse({ status: 404, description: 'Không tìm thấy kỳ thi.' })
+  getSessions(@Param('id') id: string) {
+    return this.contestsService.getSessions(id);
+  }
+
+  @Get(':id/violations')
+  @Roles(Role.INSTRUCTOR)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Giám sát kỳ thi: nhật ký từng lần vi phạm (lý do, giờ)' })
+  @ApiResponse({ status: 200, description: 'Danh sách vi phạm, mới nhất trước.' })
+  getViolations(
+    @Param('id') id: string,
+    @Query('student_id') studentId?: string,
+    @Query('limit') limit?: string,
+  ) {
+    return this.contestsService.getViolations(id, studentId, limit ? Number(limit) || 200 : 200);
+  }
+
+  @Post(':id/sessions/:studentId/reset')
+  @Roles(Role.INSTRUCTOR)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Cấp lại quyền thi tiếp cho sinh viên (reset số lần rời màn hình về 0)',
+  })
+  @ApiResponse({ status: 201, description: 'Đã cấp lại quyền thi.' })
+  @ApiResponse({ status: 403, description: 'Forbidden.' })
+  @ApiResponse({ status: 404, description: 'Không tìm thấy phiên thi.' })
+  resetCheatWarnings(
+    @Param('id') id: string,
+    @Param('studentId') studentId: string,
+  ) {
+    return this.contestsService.resetCheatWarnings(id, studentId);
+  }
+
+  @Post(':id/lockdown/verify')
+  @Roles(Role.STUDENT)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Sinh viên nhập mã giám thị để thoát chế độ lockdown sớm',
+  })
+  @ApiResponse({ status: 201, description: 'Kết quả kiểm tra mã.' })
+  verifyLockdownCode(
+    @Param('id') id: string,
+    @Body() body: { code?: string },
+    @Request() req: { user: { userId: string } },
+  ) {
+    return this.contestsService.verifyLockdownCode(
+      id,
+      req.user.userId,
+      body?.code ?? '',
+    );
   }
 
   @Post(':id/anti-cheat/warning')
@@ -141,8 +213,12 @@ export class ContestsController {
   reportCheatWarning(
     @Param('id') id: string,
     @Request() req: { user: { userId: string } },
+    @Body() body: ReportViolationDto,
   ) {
-    return this.contestsService.reportCheatWarning(id, req.user.userId);
+    return this.contestsService.reportCheatWarning(id, req.user.userId, {
+      reason: body?.reason,
+      problem_id: body?.problem_id,
+    });
   }
 
   @Post(':id/calculate-elo')

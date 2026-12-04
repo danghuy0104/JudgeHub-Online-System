@@ -1,9 +1,11 @@
-import { Injectable, NotFoundException, Logger } from '@nestjs/common';
+import { Injectable, NotFoundException, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { JudgeResultDto } from './dto/judge-result.dto';
+import { JudgeProgressDto } from './dto/judge-progress.dto';
 import { EventsGateway } from '../../events/events.gateway';
 import { UsersService } from '../users/users.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { SkillsService } from '../skills/skills.service';
 
 type SubmissionWithContests = {
   id: string;
@@ -32,6 +34,9 @@ type UpdatedSubmission = {
 
 type SubmissionTransactionClient = {
   submissionTestResult: {
+    deleteMany(args: {
+      where: { submission_id: string };
+    }): Promise<{ count: number }>;
     createMany(args: {
       data: Array<{
         submission_id: string;
@@ -77,7 +82,21 @@ export class WebhookService {
     private readonly eventsGateway: EventsGateway,
     private readonly usersService: UsersService,
     private readonly notificationsService: NotificationsService,
+    @Optional() private readonly skillsService?: SkillsService,
   ) {}
+
+  processJudgeProgress(progress: JudgeProgressDto) {
+    this.logger.log(
+      `[Judge progress] Submission ${progress.submission_id}: ${progress.completed_tests}/${progress.total_tests} tests`,
+    );
+    this.eventsGateway.emitSubmissionProgress(progress.submission_id, {
+      completed_tests: Math.min(progress.completed_tests, progress.total_tests),
+      total_tests: progress.total_tests,
+      testcase_index: progress.testcase_index,
+    });
+
+    return { success: true };
+  }
 
   async processJudgeResult(judgeResultDto: JudgeResultDto) {
     const {
@@ -149,6 +168,10 @@ export class WebhookService {
       async (tx: SubmissionTransactionClient): Promise<UpdatedSubmission> => {
         let score = 0;
 
+        // Idempotent: một bài có thể bị chấm lại (gửi lại hàng đợi, rejudge),
+        // nên xóa kết quả cũ trước khi ghi kết quả mới.
+        await tx.submissionTestResult.deleteMany({ where: { submission_id } });
+
         if (test_results && test_results.length > 0) {
           // Tính điểm: (số testcase ACCEPTED / tổng số) * 100
           const acceptedCount = test_results.filter(
@@ -195,6 +218,13 @@ export class WebhookService {
           );
         });
     }
+
+    // Cập nhật điểm kỹ năng (BKT) — chạy nền, lỗi không ảnh hưởng kết quả chấm
+    this.skillsService
+      ?.onSubmissionJudged(submission_id)
+      .catch((err: any) =>
+        this.logger.error(`[Judge Webhook] Failed to update skill mastery: ${err.message}`),
+      );
 
     // Bắn sự kiện realtime xuống Frontend qua Socket.io
     this.eventsGateway.emitSubmissionUpdate(submission_id, {

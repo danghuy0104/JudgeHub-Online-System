@@ -42,13 +42,16 @@ export interface CreateProblemDto {
   time_limit: number;
   memory_limit: number;
   allowed_languages?: string[];
+  /** false = bài soạn riêng cho lớp, không đưa vào Ngân hàng bài tập */
+  in_bank?: boolean;
   test_cases: CreateTestCaseDto[];
 }
 
-export function createProblem(data: CreateProblemDto) {
+export function createProblem(data: CreateProblemDto, opts: { quietRateLimit?: boolean } = {}) {
   return apiFetch<ProblemDto>('/api/v1/problems', {
     method: 'POST',
     body: JSON.stringify(data),
+    quietRateLimit: opts.quietRateLimit,
   });
 }
 
