@@ -176,23 +176,6 @@ export function verifyLockdownCode(contestId: string, code: string) {
   });
 }
 
-export interface PlagiarismReportDto {
-  id: string;
-  contest_id: string;
-  problem_id: string;
-  similarity_score: number;
-  created_at: string;
-  problem?: { title: string };
-  submission_1?: {
-    user?: { email: string };
-    created_at: string;
-  };
-  submission_2?: {
-    user?: { email: string };
-    created_at: string;
-  };
-}
-
 export function calculateContestElo(contestId: string) {
   return apiFetch<any>(`/api/v1/contests/${contestId}/calculate-elo`, {
     method: 'POST',
@@ -287,11 +270,6 @@ export function resetContestSession(contestId: string, studentId: string) {
 export function fetchContestSessions(contestId: string) {
   return apiFetch<{ max_warnings: number; sessions: ContestSessionDto[] }>(`/api/v1/contests/${contestId}/sessions`);
 }
-
-export function fetchPlagiarismReports(contestId: string) {
-  return apiFetch<PlagiarismReportDto[]>(`/api/v1/contests/${contestId}/plagiarism-reports`);
-}
-
 
 export function useContestsQuery() {
   return useQuery({ 

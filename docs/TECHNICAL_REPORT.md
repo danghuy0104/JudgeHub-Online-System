@@ -82,11 +82,7 @@ erDiagram
     Problem ||--o{ TestCase : "has"
     Problem ||--o{ Submission : "evaluated_on"
     Problem ||--o{ ContestProblem : "included_in"
-    Problem ||--o{ PlagiarismReport : "analyzed_in"
-
     Submission ||--o{ SubmissionTestResult : "produces"
-    Submission ||--o{ PlagiarismReport : "submission_1"
-    Submission ||--o{ PlagiarismReport : "submission_2"
 
     Class ||--o{ ClassStudent : "contains"
     Class ||--o{ Contest : "hosts"
@@ -94,7 +90,6 @@ erDiagram
 
     Contest ||--o{ ContestProblem : "contains"
     Contest ||--o{ ContestSession : "tracks"
-    Contest ||--o{ PlagiarismReport : "inspects"
 
     User {
         string id PK
@@ -173,7 +168,6 @@ erDiagram
         datetime start_time
         datetime end_time
         boolean is_private
-        boolean is_plagiarism_checked
         boolean elo_calculated "ELO đã được tự động cập nhật"
         string class_id FK
     }
@@ -186,14 +180,6 @@ erDiagram
         boolean is_disqualified
     }
 
-    PlagiarismReport {
-        string id PK
-        string contest_id FK
-        string problem_id FK
-        string submission_1_id FK
-        string submission_2_id FK
-        float similarity_score
-    }
 ```
 
 ---
@@ -309,17 +295,12 @@ flowchart LR
   - Thang điểm: bài tập trong lớp chấm `instructor_score` 0–10 (quy đổi theo `points/10` của từng bài); bài thi chấm 0–100.
 - **Xem kết quả bài tập đã hết hạn:** giảng viên xem danh sách toàn bộ sinh viên (kể cả chưa nộp) với điểm từng bài và tổng điểm; bấm vào từng bài để xem bài nộp mới nhất và chấm lại. Tiến độ bài tập tính cả sinh viên đã nộp bất kỳ trạng thái nào.
 
-### 4.5. Quản lý Kỳ thi & Phát hiện Đạo văn (Contest Management & Plagiarism Detection)
+### 4.5. Quản lý Kỳ thi (Contest Management)
 - **Tạo & Cấu hình Kỳ thi:**
   - Thiết lập thời gian bắt đầu (`start_time`), thời gian kết thúc (`end_time`).
   - Cấu hình phạm vi: Kỳ thi công khai toàn trường (`is_private = false`) hoặc Kỳ thi riêng tư cho lớp học cụ thể (`is_private = true` gắn với `class_id`).
 - **Giám sát Vi phạm Trực tiếp:** Xem số lần cảnh báo gian lận (`cheat_warnings`) của từng thí sinh trong kỳ thi, danh sách thí sinh bị truất quyền thi (`is_disqualified`). Nút "Cấp quyền thi tiếp" chỉ xuất hiện với thí sinh bị truất quyền (3/3 cảnh báo). Trạng thái kỳ thi (sắp diễn ra / đang diễn ra / đã kết thúc) cập nhật theo thời gian thực.
 - **Kết quả thi:** bảng kết quả liệt kê toàn bộ thí sinh (kể cả chưa nộp, hiển thị 0/100) theo từng bài; có nút xem bài nộp và chấm điểm cho từng bài. ELO được hệ thống tự động cập nhật khi kỳ thi kết thúc.
-- **Công cụ Quét Đạo văn (Plagiarism Detection Engine):**
-  - Sau khi kết thúc kỳ thi, giảng viên kích hoạt tính năng kiểm tra đạo văn.
-  - Hệ thống sử dụng thuật toán phân tích cú pháp (Tokenization & Winnowing Fingerprint Algorithm) để so sánh từng cặp bài nộp của cùng một bài toán.
-  - Sinh báo cáo `PlagiarismReport` hiển thị tỷ lệ tương đồng (`similarity_score`), bôi đỏ các đoạn mã nguồn giống nhau để giảng viên xử lý kỷ luật.
-
 ---
 
 ## 5. CÁC SƠ ĐỒ TUẦN TỰ NGHIỆP VỤ (SEQUENCE DIAGRAMS)

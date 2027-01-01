@@ -17,7 +17,6 @@ import { WebhookModule } from './modules/webhook/webhook.module';
 import { ContestsModule } from './modules/contests/contests.module';
 import { LeaderboardModule } from './modules/leaderboard/leaderboard.module';
 import { ClassesModule } from './modules/classes/classes.module';
-import { PlagiarismModule } from './modules/plagiarism/plagiarism.module';
 import { HomeworksModule } from './modules/homeworks/homeworks.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
 import { AiModule } from './modules/ai/ai.module';
@@ -42,7 +41,6 @@ import { TestGenModule } from './modules/testgen/testgen.module';
     ContestsModule,
     LeaderboardModule,
     ClassesModule,
-    PlagiarismModule,
     HomeworksModule,
     NotificationsModule,
     AiModule,
